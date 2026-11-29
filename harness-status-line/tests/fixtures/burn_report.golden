@@ -1,0 +1,111 @@
+history 11-05 00:04 -> 11-25 23:54 UTC, 21 days; outside-use hours skipped: 0
+
+== wk limit: 696.0 points over $2768 -> 0.251 %/$ (1% ~ $4)
+ candidate window (the ids of hypothesis.json; idx vs the average, not vs the control)
+  pub-weekend     $   104   27.0 pts  idx 1.04  90% CI 0.96..1.11
+  pub-wkday-00-08 $   216   50.6 pts  idx 0.93  90% CI 0.89..0.98
+  pub-wkday-13-19 $  1224  318.9 pts  idx 1.04  90% CI 1.02..1.05
+  wkday-normal    $  1224  299.5 pts  idx 0.97  90% CI 0.96..0.98
+ UTC hour block
+  06-09           $   504  119.0 pts  idx 0.94  90% CI 0.92..0.96
+  09-12           $   683  167.0 pts  idx 0.97  90% CI 0.96..0.98
+  12-15           $   700  179.0 pts  idx 1.02  90% CI 1.00..1.03
+  15-18           $   665  172.2 pts  idx 1.03  90% CI 1.02..1.04
+  18-21           $   216   58.8 pts  idx 1.08  90% CI 1.04..1.12
+ weekday
+  Mon             $   533  135.0 pts  idx 1.01  90% CI 1.00..1.01
+  Tue             $   533  135.0 pts  idx 1.01  90% CI 1.00..1.01
+  Wed             $   533  132.0 pts  idx 0.99  90% CI 0.98..0.99
+  Thu             $   533  132.0 pts  idx 0.99  90% CI 0.98..0.99
+  Fri             $   533  135.0 pts  idx 1.01  90% CI 1.00..1.01
+  Sat             $    52   15.0 pts  idx 1.15  90% CI 1.14..1.16
+  Sun             $    52   12.0 pts  idx 0.92  90% CI 0.92..0.93
+ day
+  2026-11-05 Thu  $   178   44.0 pts  idx 0.99
+  2026-11-06 Fri  $   178   45.0 pts  idx 1.01
+  2026-11-07 Sat  $    17    5.0 pts  idx 1.15
+  2026-11-08 Sun  $    17    4.0 pts  idx 0.92
+  2026-11-09 Mon  $   178   45.0 pts  idx 1.01
+  2026-11-10 Tue  $   178   45.0 pts  idx 1.01
+  2026-11-11 Wed  $   178   44.0 pts  idx 0.99
+  2026-11-12 Thu  $   178   44.0 pts  idx 0.99
+  2026-11-13 Fri  $   178   45.0 pts  idx 1.01
+  2026-11-14 Sat  $    17    5.0 pts  idx 1.15
+  2026-11-15 Sun  $    17    4.0 pts  idx 0.92
+  2026-11-16 Mon  $   178   45.0 pts  idx 1.01
+  2026-11-17 Tue  $   178   45.0 pts  idx 1.01
+  2026-11-18 Wed  $   178   44.0 pts  idx 0.99
+  2026-11-19 Thu  $   178   44.0 pts  idx 0.99
+  2026-11-20 Fri  $   178   45.0 pts  idx 1.01
+  2026-11-21 Sat  $    17    5.0 pts  idx 1.15
+  2026-11-22 Sun  $    17    4.0 pts  idx 0.92
+  2026-11-23 Mon  $   178   45.0 pts  idx 1.01
+  2026-11-24 Tue  $   178   45.0 pts  idx 1.01
+  2026-11-25 Wed  $   178   44.0 pts  idx 0.99
+
+== 5h limit: 2688.0 points over $2677 -> 1.004 %/$ (1% ~ $1)
+ candidate window (the ids of hypothesis.json; idx vs the average, not vs the control)
+  pub-weekend     $   100   96.0 pts  idx 0.95  90% CI 0.95..0.96
+  pub-wkday-00-08 $   210  193.5 pts  idx 0.92  90% CI 0.92..0.92
+  pub-wkday-13-19 $  1184  1230.4 pts  idx 1.04  90% CI 1.03..1.04
+  wkday-normal    $  1183  1168.1 pts  idx 0.98  90% CI 0.98..0.99
+ UTC hour block
+  06-09           $   488  464.0 pts  idx 0.95  90% CI 0.94..0.95
+  09-12           $   659  632.5 pts  idx 0.96  90% CI 0.95..0.96
+  12-15           $   676  698.5 pts  idx 1.03  90% CI 1.03..1.03
+  15-18           $   645  666.4 pts  idx 1.03  90% CI 1.02..1.03
+  18-21           $   208  226.6 pts  idx 1.08  90% CI 1.08..1.10
+ weekday
+  Mon             $   515  518.0 pts  idx 1.00  90% CI 1.00..1.01
+  Tue             $   515  519.0 pts  idx 1.00  90% CI 1.00..1.01
+  Wed             $   516  518.0 pts  idx 1.00  90% CI 1.00..1.00
+  Thu             $   515  519.0 pts  idx 1.00  90% CI 1.00..1.01
+  Fri             $   516  518.0 pts  idx 1.00  90% CI 1.00..1.01
+  Sat             $    50   48.0 pts  idx 0.95  90% CI 0.95..0.96
+  Sun             $    50   48.0 pts  idx 0.95  90% CI 0.95..0.96
+ day
+  2026-11-05 Thu  $   172  173.0 pts  idx 1.00
+  2026-11-06 Fri  $   172  174.0 pts  idx 1.01
+  2026-11-07 Sat  $    17   16.0 pts  idx 0.95
+  2026-11-08 Sun  $    17   16.0 pts  idx 0.95
+  2026-11-09 Mon  $   172  173.0 pts  idx 1.00
+  2026-11-10 Tue  $   172  173.0 pts  idx 1.00
+  2026-11-11 Wed  $   172  174.0 pts  idx 1.01
+  2026-11-12 Thu  $   171  173.0 pts  idx 1.01
+  2026-11-13 Fri  $   171  171.0 pts  idx 1.00
+  2026-11-14 Sat  $    17   16.0 pts  idx 0.95
+  2026-11-15 Sun  $    17   16.0 pts  idx 0.96
+  2026-11-16 Mon  $   172  174.0 pts  idx 1.01
+  2026-11-17 Tue  $   171  173.0 pts  idx 1.01
+  2026-11-18 Wed  $   171  171.0 pts  idx 1.00
+  2026-11-19 Thu  $   172  173.0 pts  idx 1.00
+  2026-11-20 Fri  $   172  173.0 pts  idx 1.00
+  2026-11-21 Sat  $    17   16.0 pts  idx 0.96
+  2026-11-22 Sun  $    17   16.0 pts  idx 0.95
+  2026-11-23 Mon  $   171  171.0 pts  idx 1.00
+  2026-11-24 Tue  $   172  173.0 pts  idx 1.00
+  2026-11-25 Wed  $   172  173.0 pts  idx 1.00
+
+== candidate windows against the control (the gate of hypothesis.json, Revision R1; 5h segments: 21 days (2026-11-05 .. 2026-11-25 UTC); wk segments: 15 days; cost unit $)
+hypotheses on the 5h limit in $ (plain $ (U not accepted)): window points per $ over the weekday control wkday-normal; wk alongside (shown, must not contradict, not a gate item); names only from the measured index
+gate: >= 10 days with data in each group (>= 3 weekends for a weekend window), 90% CI half-width <= 0.1 and outside 1 +/- 0.15, both halves on that side, permutation vs the control p <= 0.05 (weekday windows: block placement, the weekend: whole-day relabelling; 500 placements); all pass -> promoted
+a promoted window is demoted when its index is inside the band, or when the gate fails on 3 daily runs in a row
+
+pub-wkday-13-19  expect fast 5h idx 1.05  CI 1.05..1.06  wk idx 1.06  CI 1.06..1.06  flat          mode -
+  have/need: days in 15/10  days ctl 15/10  weekends 0/0  CI half-width 0.007/<=0.1  CI 0/1  halves 0/1  perm 1/1  (p 0.002, n 500)
+
+pub-weekend      expect slow 5h idx 1.02  CI 1.01..1.02  wk idx 1.02  CI 1.00..1.04  collecting    mode -
+  have/need: days in 6/10  days ctl 15/10  weekends 3/3  CI half-width 0.005/<=0.1  CI 0/1  halves 0/1  perm 0/1  (p 0.0838, n 500)
+  permutation: whole-day relabelling on the hours 08-13,19-24 UTC (window idx there 0.99)
+
+pub-wkday-00-08  expect slow 5h idx 0.94  CI 0.94..0.95  wk idx 0.99  CI 0.96..1.02  flat          mode -
+  have/need: days in 15/10  days ctl 15/10  weekends 0/0  CI half-width 0.006/<=0.1  CI 0/1  halves 0/1  perm 1/1  (p 0.002, n 500)
+
+== unit U (R1): 5h blocks of >= 10 points over the last 42 days of history: 213 blocks, 2507.0 points, 20 days
+ alpha (cache read vs the price table) 1.00  90% CI 1.00..1.00
+ multipliers vs sonnet, every family free (gate: CI beyond 1 +/- 0.1 and LOO -3 %): opus 1.00 (1.00..1.00) stays 1  haiku 1.00 (1.00..1.00) stays 1  fable 1.00 (1.00..1.00) stays 1
+ LOO error (5h points, weight 1/y): U 0.18 vs plain $ 0.18 -> NOT accepted (LOO of U 0.179 is not 5 % below plain $ 0.179; alpha's CI 1.00..1.00 does not lie below 1): plain $
+ rho (5h points per wk point over common segments) 3.86 from 1136.0 / 294.0 points
+ k_wk 0.2530 % of the weekly limit per $ over the last 14 days (196.0 wk points, 196 segments, 8 days)
+
+== effort diagnostic (not part of the unit): not evaluated, a group (high / medium-or-lower) has no $

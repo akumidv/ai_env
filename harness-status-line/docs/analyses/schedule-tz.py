@@ -21,11 +21,11 @@ samples = an.read_samples()
 H = collections.defaultdict(lambda: [0.0, 0.0])   # epoch hour -> [normalised pts, $]
 for lim in ('wk','5h'):
     pts = []
-    S = [(t,w,f) for t,w,f in samples]
+    S = [(r.t, r.wk, r.five, r.stale) for r in samples]   # rows with stale=True are dips / pending drops (flag_series): no pair across them
     ivs = []
-    for (t1,w1,f1),(t2,w2,f2) in zip(S,S[1:]):
+    for (t1,w1,f1,s1),(t2,w2,f2,s2) in zip(S,S[1:]):
         dt=t2-t1
-        if dt<=0: continue
+        if dt<=0 or s1 or s2: continue
         if lim=='wk':
             if dt<=10800 and w2>=w1: ivs.append((t1,t2,(w2-w1)/100.0))
         else:

@@ -12,6 +12,8 @@ Every connection also gets the speed matrix and per-model median speeds (Claude:
 
   statusline-analyze.py              daily profile (background, nice 19) of every Claude account in turn
   statusline-analyze.py --account KEY   the same for one account only (the status line passes its own)
+  statusline-analyze.py --quarantine-history [--account KEY] [--dry-run]
+                                     moves the stale rows of the limit history aside (history.quarantine-<stamp>, with a backup)
   statusline-analyze.py --collect    fast collector (every ~5 min): activity hours of ALL sessions (VS Code
                                      extension, OpenCode, pi, ...), current pace and speed per connection -> tmpfs
 
@@ -29,9 +31,11 @@ weights every assistant message by price (per model and token type) and buckets 
 Writes ~/.local/state/harness-status-line/api.anthropic.com/profile (shell-readable) and profile.json (inspection).
 Run in the background once a day by statusline-command.sh. stdlib only.
 usage: statusline-analyze.py [--wk-x100 N --reset EPOCH]   (override calibration, for tests; not persisted)
-       statusline-analyze.py --burn   (read-only report: does the burn rate differ by hour / mode / weekday / day?)
+       statusline-analyze.py --burn   (read-only report: does the burn rate differ by candidate window / hour / weekday / day?)
+       statusline-analyze.py --hypothesis [--account KEY]   (read-only: the time-of-day candidates, index + CI, have/need of the gate, verdict; the daily run writes them to hypothesis.json)
+       statusline-analyze.py --burn-table [--account KEY]   (read-only: ONE table, 2-hour UTC blocks x weekday, each cell two lines: wk and 5h index with a range; [--width N] splits it in two stacked tables when narrower than 153)
 """
-import bisect, collections, datetime, fcntl, glob, itertools, json, os, random, re, subprocess, sys, time
+import bisect, calendar, collections, dataclasses, datetime, fcntl, glob, itertools, json, math, os, random, re, shutil, subprocess, sys, time
 
 HOME = os.path.expanduser('~')
 HSL_STATE = os.path.join(HOME, '.local/state/harness-status-line')        # durable data; one folder per CONNECTION (provider = endpoint host)
@@ -65,8 +69,10 @@ STATE = os.path.join(ANTH_DIR, 'analyze-state.json')
 OUT = os.path.join(ANTH_DIR, 'profile')
 MEASURES = os.path.join(ANTH_DIR, 'measures.jsonl')              # one record per completed UTC day (long-term log)
 STATE_VERSION = 7                # 5: per-message start/end (speed); 6: + cache write 1h (5m = cw - cw1h); 7: + effort, speed, thinking
-HISTORY = os.path.join(ANTH_DIR, 'history')            # LIMIT axis: "epoch wk_x100 5h_x100 wk_reset 5h_reset"
+HISTORY = os.path.join(ANTH_DIR, 'history')            # LIMIT axis: "epoch wk_x100 5h_x100 wk_reset 5h_reset [session_tag]" (older rows: 5 columns; `-` = unknown; the tag = the writer session, 8 chars)
+WKRESET = os.path.join(ANTH_DIR, 'wkreset')            # "weekly_reset_epoch epoch wk_x100": a manual reset of the limits noted by the status line
 RESET_DROP = 300                 # x100: a wk% drop this big within one weekly window = manual reset (history has 1-point backward steps = noise)
+PERSIST_SECONDS = 1800           # a drop is a genuine reset only if the series stays low this long after it (a stale replay returns within seconds)
 TOKENS = os.path.join(ANTH_DIR, 'tokens')              # TOKEN axis: raw tokens per 5-min bucket, model, effort, speed (never trimmed)
 TOK_FIELDS = ('input', 'output', 'cache_read', 'cache_write_5m', 'cache_write_1h')
 TOK_BUCKET = 300
@@ -119,45 +125,135 @@ def cost(u, p):
             + (u.get('cache_read_input_tokens') or 0) * p[2] + (w5 or 0) * p[3] + (w1 or 0) * p[4]) / 1e6
 
 
-DEFAULT_SCHED = (13, 19, 8)     # UTC hours: peak start, peak end, eco end (weekdays); weekends = eco
-SCHED = list(DEFAULT_SCHED)
-RECENT_DAYS = 42                # factors and boundaries are fitted on the most recent weeks only
-PRELIM_PAIRS, PRELIM_LAMBDA = 8, 8.0   # preliminary mode factors: min wk pairs, shrinkage toward 1
+# Exploratory only (derive_hourly, docs/analyses/hour-lambda.py): the profile carries no hour factors (docs/analysis-model-a2.md, decision 8)
+PRELIM_PAIRS = 8                # derive_hourly: min wk pairs
 HOUR_LAMBDA = 0.3               # ridge of the hour-of-day fit (pulls an hour toward 'average' when it has little cost)
 HOUR_MIN_USD = 10.0             # an hour (smoothed over +-1 h, weekday/weekend apart) with less cost than this has no data
 MODE_BAND = 0.15                # factor >= 1+band -> peak, <= 1-band -> eco, between -> normal
-MODEMAP = None                  # mode per week slot (epoch hour % 168), derived from the data; None = the default schedule
-
-
-def mode_of(t):   # the status line's modes (UTC): 2 peak, 0 eco, 1 normal; from the data (MODEMAP), else the default schedule
-    if MODEMAP:
-        return MODEMAP[int(t) // 3600 % SLOTS]
-    return default_mode_of(t)
-
-
-def default_mode_of(t):   # the published schedule: peak weekdays 13-19 UTC, eco weekends + weekdays before 08
-    d, h = int(t) // 86400, int(t) % 86400 // 3600
-    dow = (d + 3) % 7 + 1
-    if dow <= 5 and SCHED[0] <= h < SCHED[1]:
-        return 2
-    return 0 if (dow > 5 or h < SCHED[2]) else 1
 
 
 def model_key(m):
     return re.sub(r'-\d{8}$', '', (m or 'unknown').replace('claude-', ''))
 
 
-def read_samples():
-    """History lines 'epoch wk_x100 five_x100 [reset]' -> [(t, wk, five or None)]."""
-    out = []
+@dataclasses.dataclass
+class HistoryRow:
+    """One valid `history` line. `stale` = a dip (a lower reading that returns to the old level within PERSIST_SECONDS, i.e.
+    a replay) or a PENDING drop (not yet old enough to tell); `pending` = only the latter (a dip is quarantined, a pending
+    drop is not); `credit` = the points x100 a PERSISTENT drop (genuine manual reset) at this row handed back."""
+    t: int
+    wk: int
+    five: int | None
+    wk_reset: int | None
+    five_reset: int | None
+    tag: str | None
+    stale: bool = False
+    pending: bool = False
+    credit: int = 0
+
+
+def parse_history_line(text):
+    """'epoch wk_x100 [5h_x100 [wk_reset [5h_reset [tag]]]]' -> HistoryRow, or None for a malformed line (NUL bytes,
+    non-numeric epoch / wk). `-` or a non-number in an optional column = unknown."""
+    p = text.split()
+    num = lambda i: int(p[i]) if len(p) > i and p[i].isascii() and p[i].isdigit() else None
+    if num(0) is None or num(1) is None:
+        return None
+    tag = p[5] if len(p) > 5 and re.fullmatch(r'[a-z0-9]{1,16}', p[5]) else None
+    return HistoryRow(num(0), num(1), num(2), num(3), num(4), tag)
+
+
+def flag_series(rows, level, window):
+    """The dips / pending drops / credited resets of ONE limit series: rows (in file order) of one window (`window(row)`: the
+    reset time, None = unknown, not judged) are compared with the running maximum of their window (`level(row)`, None = not in
+    the series). A lower row is a dip; a drop of >= RESET_DROP is a genuine reset only if the window's next PERSIST_SECONDS of
+    rows never come back within RESET_DROP of the old maximum (rule a; a window that ended earlier: judged on the rows it has).
+    Rule b: even then it is a replay (a dip) when the first later row above the plateau is EXACTLY the old maximum - the writer
+    records every whole-% step, so a real climb shows intermediate values, and a one-step return means the counter never moved
+    (a stale writer's constant plateau after the live one stopped). The end of the file with less data than that = PENDING.
+    -> (dip row indexes, pending row indexes, {row index: credited points})."""
+    groups, last_window = {}, None
+    for i, r in enumerate(rows):
+        w, v = window(r), level(r)
+        if w is not None and v is not None:
+            groups.setdefault(w, []).append(i)
+            last_window = w
+    dips, pending, credits = set(), set(), {}
+    for w, grp in groups.items():
+        base, n = level(rows[grp[0]]), len(grp)
+        for k, i in enumerate(grp):
+            v = level(rows[i])
+            if v >= base:
+                base = v
+                continue
+            if base - v < RESET_DROP:                   # a small backward step: noise, never a reset
+                dips.add(i)
+                continue
+            returned, covered = False, False            # covered = the series is known for PERSIST_SECONDS after the drop
+            for j in range(k + 1, n):
+                dt = rows[grp[j]].t - rows[i].t
+                if dt > PERSIST_SECONDS:
+                    covered = True
+                    break
+                if base - level(rows[grp[j]]) < RESET_DROP:
+                    returned = True
+                    break
+            if returned:
+                dips.add(i)
+            elif covered or w != last_window:
+                above = next((level(rows[grp[j]]) for j in range(k + 1, n) if level(rows[grp[j]]) > v), None)
+                if above == base:                       # rule b: a one-step exact return to the old maximum
+                    dips.add(i)
+                    continue
+                credits[i] = base - v
+                base = v
+            else:
+                pending.add(i)
+    return dips, pending, credits
+
+
+def flag_history_rows(rows):
+    """Sets `stale` / `pending` / `credit` on the rows (in place): the weekly series per wk_reset, the 5h series per 5h_reset."""
+    wk_dips, wk_pending, credits = flag_series(rows, lambda r: r.wk, lambda r: r.wk_reset or None)
+    f_dips, f_pending, _ = flag_series(rows, lambda r: r.five, lambda r: r.five_reset or None)
+    dips, pending = wk_dips | f_dips, (wk_pending | f_pending)
+    for i, r in enumerate(rows):
+        r.stale = i in dips or i in pending
+        r.pending = i in pending and i not in dips
+        r.credit = 0 if r.stale else credits.get(i, 0)
+
+
+def split_lines(data):
+    """The lines of `data` (bytes) with their newlines, exactly as they are (no other character splits a line)."""
+    return re.findall(rb'[^\n]*\n|[^\n]+', data)
+
+
+def classify_history(data):
+    """Every line of the history bytes as (raw line incl. the newline, HistoryRow or None if malformed / blank), flags set
+    (flag_history_rows)."""
+    lines = [(raw, parse_history_line(raw.decode('utf-8', 'replace'))) for raw in split_lines(data)]
+    flag_history_rows([r for _, r in lines if r])
+    return lines
+
+
+def load_history_lines(path=None):
+    """classify_history of the history file (a missing file = no lines). The one reader of the limit axis: every analysis
+    reads through it (read_history_rows)."""
     try:
-        for line in open(HISTORY):
-            p = line.split()
-            if len(p) >= 2 and p[0].isdigit() and p[1].isdigit():
-                out.append((int(p[0]), int(p[1]), int(p[2]) if len(p) > 2 and p[2].isdigit() else None))
+        with open(path or HISTORY, 'rb') as f:
+            return classify_history(f.read())
     except OSError:
-        pass
-    return out
+        return []
+
+
+def read_history_rows(path=None):
+    """The valid rows of the history in file order (HistoryRow, flags set); malformed lines are skipped."""
+    return [r for _, r in load_history_lines(path) if r]
+
+
+def read_samples():
+    """The valid history rows (HistoryRow: t, wk, five; `stale` rows are dips / pending drops, see flag_series)."""
+    return read_history_rows()
 
 
 def solve(A, b):
@@ -178,25 +274,27 @@ def solve(A, b):
     return [M[i][n] / M[i][i] for i in range(n)]
 
 
-# ---- burn factor grids: how fast the limit burns per unit of token cost, by time of week ----
+# ---- exploratory: hour-of-day burn factors (derive_hourly; NOT on the profile path, which is flat: docs/analysis-model-a2.md) ----
 def _dh(sw):
     t = sw * SLOT
     return (t % 86400) // 3600, (t % 86400) // SLOT, ((t // 86400 + 3) % 7 + 1) > 5      # hour, half-hour of day, weekend?
 
 
-GRIDS = {                                      # name -> (bins, week-slot -> bin); ordered simple -> fine
-    'flat':      (1,  lambda sw: 0),
-    'schedule3': (3,  lambda sw: mode_of(sw * SLOT)),
-}
-GRID_MARGIN = 1.05                              # prefer the simpler grid unless a finer one wins by more than 5% (CV error)
-LAMBDAS = (0.3, 3.0, 30.0)                      # ridge strength relative to mean(diag A); pulls bins toward "no effect"
+def same_five_window(a, b):
+    """True when two history rows carry the same KNOWN 5h reset time: only then is `b.five - a.five` a step of one 5h window
+    (a rollover can leave the new window's level at or above the old one's; an unknown reset cannot rule that out)."""
+    return bool(a.five_reset) and a.five_reset == b.five_reset
 
 
 def build_pairs(samples, buckets, skip=()):
     """One row per interval between consecutive history samples and per limit (wk, 5h):
-    observed % step y and the token cost spent in the interval per week-slot."""
+    observed % step y and the token cost spent in the interval per week-slot. Samples = HistoryRow (read_samples); a pair
+    with a stale endpoint (dip / pending drop) is not formed, so no pair bridges a dip either."""
     pairs = []
-    for (t1, w1, f1), (t2, w2, f2) in zip(samples, samples[1:]):
+    for a, b in zip(samples, samples[1:]):
+        if a.stale or b.stale:                       # a dip or a pending drop: never a pair across it
+            continue
+        (t1, w1, f1), (t2, w2, f2) = (a.t, a.wk, a.five), (b.t, b.wk, b.five)
         dt = t2 - t1
         if dt <= 0:
             continue
@@ -209,7 +307,7 @@ def build_pairs(samples, buckets, skip=()):
             continue
         if dt <= 10800 and w2 >= w1:
             pairs.append({'lim': 'wk', 'y': (w2 - w1) / 100.0, 'cs': cs, 'day': t1 // 86400})
-        if f1 is not None and f2 is not None and dt <= 18000 and f2 >= f1:      # a drop = new 5h window: skip
+        if f1 is not None and f2 is not None and dt <= 18000 and f2 >= f1 and same_five_window(a, b):   # a new 5h window: skip
             pairs.append({'lim': '5h', 'y': (f2 - f1) / 100.0, 'cs': cs, 'day': t1 // 86400})
     for lim in ('wk', '5h'):        # each limit in its own units -> divide by its mean burn per $, so they can be pooled
         P = [p for p in pairs if p['lim'] == lim]
@@ -238,40 +336,12 @@ def fit_grid(pairs, binmap, nb, lam_rel):
     return [max(t, 0.0) for t in th] if th else [1.0] * nb
 
 
-def sse(pairs, binmap, th):
-    tot = 0.0
-    for p in pairs:
-        pred = sum(th[binmap[sw]] * v for sw, v in p['cs'].items())
-        tot += (p['yn'] - pred) ** 2
-    return tot
-
-
-def folds_by_day(pairs, k):
-    days = sorted({p['day'] for p in pairs})
-    size = max(1, -(-len(days) // k))
-    idx = {d: i // size for i, d in enumerate(days)}
-    return [[p for p in pairs if idx[p['day']] == f] for f in range(max(idx.values()) + 1)]
-
-
-def cv_error(pairs, name, lam_rel, k=5, binmap=None):
-    nb, fn = GRIDS[name]
-    binmap = binmap or [fn(sw) for sw in range(SLOTS)]
-    fo = folds_by_day(pairs, k)
-    tot = 0.0
-    for i, test in enumerate(fo):
-        train = [p for j, f in enumerate(fo) if j != i for p in f]
-        th = [1.0] * nb if name == 'flat' else fit_grid(train, binmap, nb, lam_rel)
-        tot += sse(test, binmap, th)
-    return tot
-
-
 def derive_hourly(pairs):
-    """Modes and factors FROM THE DATA, per hour of the week (weekday / weekend apart): the burn per $ of every hour of
-    the day (ridge fit, then averaged over the hour and its two neighbours, weighted by cost). An hour is peak if its factor
-    is >= 1+MODE_BAND, eco if <= 1-MODE_BAND, else normal; an hour with too little cost has no data and keeps the default
-    schedule's mode (factor 0 = unknown). Sets MODEMAP. Returns None when there is nothing to fit."""
-    global MODEMAP
-    MODEMAP = None
+    """EXPLORATORY (docs/analyses/hour-lambda.py; nothing of it reaches the profile, decision 8 of docs/analysis-model-a2.md):
+    hour-of-day factors per hour of the week (weekday / weekend apart) from build_pairs: the burn per $ of every hour of the day
+    (ridge fit, then averaged over the hour and its two neighbours, weighted by cost). An hour is labelled peak if its factor is
+    >= 1+MODE_BAND, eco if <= 1-MODE_BAND, else normal; an hour with too little cost has no data (factor 0, neutral normal).
+    -> {hourly_x100, mode_factors, windows_utc, hourly_factor_utc}; None when there is nothing to fit. Changes no state."""
     if sum(1 for p in pairs if p['lim'] == 'wk') < PRELIM_PAIRS:
         return None
     bm = [_dh(sw)[2] * 24 + _dh(sw)[0] for sw in range(SLOTS)]
@@ -301,7 +371,6 @@ def derive_hourly(pairs):
         v = min(max(v / ref, 0.3), 3.0)
         hf[sw] = int(round(v * 100))
         mm.append(2 if v >= 1 + MODE_BAND else 0 if v <= 1 - MODE_BAND else 1)
-    MODEMAP = mm
     th3 = fit_grid(pairs, mm, 3, 0.3)
     c3 = [0.0] * 3
     for p in pairs:
@@ -325,109 +394,6 @@ def derive_hourly(pairs):
     return {'hourly_x100': hf, 'mode_factors': mfac, 'windows_utc': runs,
             'hourly_factor_utc': {dt: [round(f[we * 24 + h] / ref, 2) if f[we * 24 + h] is not None else None for h in range(24)]
                                   for we, dt in ((0, 'weekday'), (1, 'weekend'))}}
-
-
-def analyze_factors(samples, buckets, mean, min_pairs=150, min_cost=100.0, min_days=14, n_perm=20, skip=()):
-    """Pick the time grid the data supports (cross-validated by day-blocks), fit it, report factors per week slot."""
-    res = {'status': 'insufficient data', 'grid': None, 'factors_slot': None, 'mode_factors': [None] * 3, 'prelim': False}
-    pairs = build_pairs(samples, buckets, skip)
-    if pairs:
-        last = max(p['day'] for p in pairs)
-        pairs = [p for p in pairs if p['day'] > last - RECENT_DAYS]
-    hr = derive_hourly(pairs)
-    res['hourly_x100'] = hr['hourly_x100'] if hr else None
-    res['schedule_utc'] = ({'source': 'data (hours with cost >= $%g around them; the rest are neutral normal)' % HOUR_MIN_USD,
-                            'modes': hr['windows_utc'], 'factor_by_hour': hr['hourly_factor_utc']}
-                           if hr else {'source': 'default (too little data)', 'peak_start': DEFAULT_SCHED[0], 'peak_end': DEFAULT_SCHED[1], 'eco_end': DEFAULT_SCHED[2]})
-    days = len({p['day'] for p in pairs})
-    cost = sum(sum(p['cs'].values()) for p in pairs if p['lim'] == 'wk')
-    res.update(pairs=len(pairs), days=days, cost_usd_in_wk_pairs=round(cost, 1),
-               need='>=%d pairs, >=$%d, >=%d days' % (min_pairs, min_cost, min_days))
-    if len(pairs) < min_pairs or cost < min_cost or days < min_days:
-        # PRELIMINARY: what the data say so far, not clamped (the status line marks it with '~')
-        if hr:
-            res['mode_factors'] = hr['mode_factors']
-            res['status'] = 'preliminary (%d wk pairs; factors and modes from the data, not validated)' % sum(1 for p in pairs if p['lim'] == 'wk')
-            res['prelim'] = True
-        return res
-    cv, best_lam = {}, {}
-    for name in GRIDS:
-        if name == 'flat':
-            cv[name], best_lam[name] = cv_error(pairs, 'flat', 0), 0
-            continue
-        errs = {lam: cv_error(pairs, name, lam) for lam in LAMBDAS}
-        best_lam[name] = min(errs, key=errs.get)
-        cv[name] = errs[best_lam[name]]
-    base = cv['flat'] or 1.0
-    res['cv_error_vs_flat'] = {n: round(v / base, 3) for n, v in cv.items()}
-    # Event-driven samples end an interval exactly when the % steps, so "finer grid beats flat" is biased even with
-    # NO time effect. A grid is accepted only if it beats flat by >5% AND beats the same grid with the slot->bin
-    # labels shuffled (null), n_perm times. Everything else falls back to the simpler grid / flat.
-    rng, ok = random.Random(7), {}
-    nulls = {}
-    for name in GRIDS:
-        if name == 'flat':
-            continue
-        r = cv[name] / base
-        if r >= 0.95:
-            continue
-        nb, fn = GRIDS[name]
-        bm0 = [fn(sw) for sw in range(SLOTS)]
-        nl = []
-        for _ in range(n_perm):
-            bm = bm0[:]
-            rng.shuffle(bm)
-            nl.append(cv_error(pairs, name, best_lam[name], binmap=bm) / base)
-        nulls[name] = round(min(nl), 3)
-        if r < min(nl):
-            ok[name] = r
-    res['null_best_ratio'] = nulls
-    if ok:
-        best_r = min(ok.values())
-        chosen = next(n for n in GRIDS if n in ok and ok[n] <= best_r * GRID_MARGIN)
-    else:
-        chosen = 'flat'
-    res['grid'] = chosen
-    res['status'] = 'ok' if chosen != 'flat' else 'no time-of-day effect detected'
-
-    def slot_factors(name):
-        nb, fn = GRIDS[name]
-        bm = [fn(sw) for sw in range(SLOTS)]
-        th = fit_grid(pairs, bm, nb, best_lam[name]) if name != 'flat' else [1.0]
-        ts = [th[bm[sw]] for sw in range(SLOTS)]
-        w = [mean[sw] if mode_of(sw * SLOT) == 1 else 0.0 for sw in range(SLOTS)]
-        ref = sum(t * x for t, x in zip(ts, w)) / (sum(w) or 1.0) or 1.0            # normal-schedule slots = 1
-        return [round(min(max(t / ref, 0.05), 20.0), 3) for t in ts]
-    fs = slot_factors(chosen)
-    res['factors_slot'] = fs
-    res['factors_by_hour_utc'] = {
-        'weekday': [round(sum(fs[sw] for sw in range(SLOTS) if _dh(sw)[0] == h and not _dh(sw)[2]) / max(1, sum(1 for sw in range(SLOTS) if _dh(sw)[0] == h and not _dh(sw)[2])), 2) for h in range(24)],
-        'weekend': [round(sum(fs[sw] for sw in range(SLOTS) if _dh(sw)[0] == h and _dh(sw)[2]) / max(1, sum(1 for sw in range(SLOTS) if _dh(sw)[0] == h and _dh(sw)[2])), 2) for h in range(24)],
-    }
-    if 'schedule3' in best_lam:                                       # the 3 modes of the assumed schedule, for the fallback display
-        f3 = slot_factors('schedule3')
-        res['mode_factors'] = [round(f3[next(sw for sw in range(SLOTS) if mode_of(sw * SLOT) == m)], 2) for m in range(3)]
-        if hr:                                                         # shown even when no time-of-day effect passed the check ('~')
-            res['mode_factors'] = hr['mode_factors']
-            res['prelim'] = res['prelim'] or chosen == 'flat'
-    # ---- did the regime change? needs >= 28 days: older-half model vs newer data ----
-    span = max(p['day'] for p in pairs) - min(p['day'] for p in pairs)
-    res['span_days'] = span
-    if span >= 28 and chosen != 'flat':
-        mid = sorted(p['day'] for p in pairs)[len(pairs) // 2]
-        old, new = [p for p in pairs if p['day'] < mid], [p for p in pairs if p['day'] >= mid]
-        nb, fn = GRIDS[chosen]
-        bm = [fn(sw) for sw in range(SLOTS)]
-        th_old = fit_grid(old, bm, nb, best_lam[chosen])
-        a_err = sse(new, bm, th_old)
-        b_err = sum(sse(t, bm, fit_grid([p for j, f in enumerate(folds_by_day(new, 3)) if j != i for p in f], bm, nb, best_lam[chosen]))
-                    for i, t in enumerate(folds_by_day(new, 3)))
-        # EXPLORATORY: calibrated on synthetic data this ratio does not separate a shifted schedule from a stable one
-        # (stable 0.8-1.2, shifted 1.0-1.35), so no verdict is given - only the number, for eyeballing over many weeks.
-        res['regime_change'] = {'older_model_error_vs_newer_cv': round(a_err / (b_err or 1.0), 2), 'verdict': 'not reliable - indicator only'}
-    else:
-        res['regime_change'] = 'needs >= 28 days of history (have %d)' % span
-    return res
 
 
 def iso_ts(ts):
@@ -489,35 +455,126 @@ def scan(path, st, host=None):
 
 
 def last_limits():
-    """(wk_x100, reset_epoch) from the newest history line that carries the reset time."""
+    """(wk_x100, reset_epoch) from the newest settled history row that carries the reset time."""
     res = None
-    try:
-        for line in open(HISTORY):
-            p = line.split()
-            if len(p) >= 4 and p[1].isdigit() and p[3].isdigit():
-                res = (int(p[1]), int(p[3]))
-    except OSError:
-        pass
+    for r in read_history_rows():
+        if r.wk_reset is not None and not r.stale:
+            res = (r.wk, r.wk_reset)
     return res
 
 
 def wk_credit_of(rw):
     """Points x100 of the weekly limit handed back by manual resets inside the weekly window that ends at rw: the sum of the
-    wk% drops >= RESET_DROP between consecutive history rows with the SAME reset time (a real weekly reset changes it). A reset
-    may be partial (one model, e.g. Fable: its use is taken off the weekly limit). Calibration counts wk% + credit as the
-    use of the week, so it stays comparable with the cost of the whole week."""
-    credit, prev = 0, None
-    try:
-        for line in open(HISTORY):
-            p = line.split()
-            if len(p) >= 4 and p[0].isdigit() and p[1].isdigit() and p[3].isdigit():
-                cur = (int(p[1]), int(p[3]))
-                if prev and cur[1] == rw and prev[1] == rw and prev[0] - cur[0] >= RESET_DROP:
-                    credit += prev[0] - cur[0]
-                prev = cur
-    except OSError:
-        pass
-    return credit
+    PERSISTENT wk% drops >= RESET_DROP within that window (flag_series: a replay dip or a pending drop is not credited; a real
+    weekly reset changes the reset time). A reset may be partial (one model, e.g. Fable: its use is taken off the weekly
+    limit). Calibration counts wk% + credit as the use of the week, so it stays comparable with the cost of the whole week."""
+    return sum(r.credit for r in read_history_rows() if r.wk_reset == rw)
+
+
+def utc_text(epoch):
+    return datetime.datetime.fromtimestamp(epoch, datetime.timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')
+
+
+def free_stamp(paths, stamp):
+    """The stamp (or stamp + '-N') for which no `<path>-<stamp>` exists yet: a quarantine run never overwrites a file."""
+    for n in itertools.count():
+        s = stamp if n == 0 else '%s-%d' % (stamp, n)
+        if not any(os.path.lexists('%s-%s' % (p, s)) for p in paths):
+            return s
+
+
+def plan_wkreset(data, rows):
+    """Indexes of the `wkreset` lines (`rwe epoch wk_x100`) that no persistent or pending drop of the history explains: the same
+    weekly window, the same wk after the reset, a row written within an hour after the noted response. Unparsable lines stay."""
+    settled = [r for r in rows if not (r.stale and not r.pending) and (r.credit or r.pending)]
+    moved = []
+    for i, raw in enumerate(split_lines(data)):
+        p = raw.decode('utf-8', 'replace').split()
+        if len(p) < 3 or not all(x.isascii() and x.isdigit() for x in p[:3]):
+            continue
+        rwe, t, wk = int(p[0]), int(p[1]), int(p[2])
+        if not any(r.wk_reset == rwe and r.wk == wk and 0 <= r.t - t <= 3600 for r in settled):
+            moved.append(i)
+    return moved
+
+
+def write_new_file(path, data):
+    with open(path, 'xb') as f:                      # 'x': never overwrites
+        f.write(data)
+
+
+def replace_with(path, data, mode_from):
+    """Atomic replace: temp file in the same folder + os.replace; the mode of `mode_from` is kept."""
+    tmp = '%s.tmp-%d' % (path, os.getpid())
+    with open(tmp, 'xb') as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+    shutil.copymode(mode_from, tmp)
+    os.replace(tmp, path)
+
+
+def quarantine_history(history_path, wkreset_path, dry_run=False, stamp=None, out=print):
+    """`--quarantine-history`: moves the stale rows of the limit axis aside, never deleting data.
+    Flagged = the DIPS of flag_series (replays; NOT the pending drops at the tail) and malformed / NUL lines. With dry_run it
+    only prints the plan. Otherwise: history.bak-<stamp> (a copy, mtime kept), history.quarantine-<stamp> (the flagged lines
+    verbatim), history rewritten without them (temp file + os.replace; the bytes a status line appended since the read are
+    carried over; what it appends in the last instant between that read and the replace is lost - a residual race, so run it
+    when no CLI session is working). The wkreset lines no persistent drop explains go to wkreset.quarantine-<stamp> (with a
+    backup). Other files are never touched. -> {'flagged': n, 'kept': n, 'wkreset_moved': n}."""
+    if not os.path.exists(history_path):
+        out('no history at %s' % history_path)
+        return {'flagged': 0, 'kept': 0, 'wkreset_moved': 0}
+    with open(history_path, 'rb') as f:
+        data = f.read()
+    lines = classify_history(data)
+    rows = [r for _, r in lines if r]
+    flagged = [i for i, (raw, r) in enumerate(lines)
+               if (r.stale and not r.pending if r else raw.decode('utf-8', 'replace').strip())]   # a dip, or a malformed non-blank line
+    drop = set(flagged)
+    kept = [raw for i, (raw, _) in enumerate(lines) if i not in drop]
+    dips = [lines[i][1] for i in flagged if lines[i][1]]
+    wk_moved, wk_data, wk_lines = [], b'', []
+    if os.path.exists(wkreset_path):
+        with open(wkreset_path, 'rb') as f:
+            wk_data = f.read()
+        wk_lines = split_lines(wk_data)
+        wk_moved = plan_wkreset(wk_data, rows)
+    out('history: %d lines, %d valid rows; to quarantine: %d (%d dips of stale replays, %d malformed lines); %d lines remain' % (
+        len(lines), len(rows), len(flagged), len(dips), len(flagged) - len(dips), len(kept)))
+    if dips:
+        out('  the flagged rows: first %d (%s), last %d (%s)' % (dips[0].t, utc_text(dips[0].t), dips[-1].t, utc_text(dips[-1].t)))
+    out('wkreset: %d of %d lines are not explained by a persistent drop and move aside' % (len(wk_moved), len([x for x in wk_lines if x.strip()])))
+    for i in wk_moved:
+        out('  ' + wk_lines[i].decode('utf-8', 'replace').rstrip())
+    result = {'flagged': len(flagged), 'kept': len(kept), 'wkreset_moved': len(wk_moved)}
+    if dry_run:
+        out('dry run: nothing written')
+        return result
+    if not flagged and not wk_moved:
+        out('nothing to do')
+        return result
+    stamp = free_stamp([history_path + '.bak', history_path + '.quarantine', wkreset_path + '.bak', wkreset_path + '.quarantine'],
+                       stamp or datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%S'))
+    if flagged:
+        shutil.copy2(history_path, '%s.bak-%s' % (history_path, stamp))     # exclusive-name checked above; mtime kept
+        write_new_file('%s.quarantine-%s' % (history_path, stamp), b''.join(lines[i][0] for i in flagged))
+        with open(history_path, 'rb') as f:                                  # carry over what a status line appended meanwhile
+            f.seek(0, os.SEEK_END)
+            if f.tell() < len(data):
+                raise RuntimeError('%s shrank while it was read (%d -> %d bytes): nothing replaced' % (history_path, len(data), f.tell()))
+            f.seek(len(data))
+            extra = f.read()
+        replace_with(history_path, b''.join(kept) + extra, history_path)
+        out('history rewritten: %d lines moved to %s.quarantine-%s (backup %s.bak-%s)%s' % (
+            len(flagged), history_path, stamp, history_path, stamp, '; %d bytes appended meanwhile carried over' % len(extra) if extra else ''))
+    if wk_moved:
+        shutil.copy2(wkreset_path, '%s.bak-%s' % (wkreset_path, stamp))
+        write_new_file('%s.quarantine-%s' % (wkreset_path, stamp), b''.join(wk_lines[i] for i in wk_moved))
+        moved = set(wk_moved)
+        replace_with(wkreset_path, b''.join(x for i, x in enumerate(wk_lines) if i not in moved), wkreset_path)
+        out('wkreset: %d lines moved to %s.quarantine-%s' % (len(wk_moved), wkreset_path, stamp))
+    return result
 
 
 def parse_tok_line(line):
@@ -605,22 +662,19 @@ def append_tokens(msgs, now, path=TOKENS, host=None):
     return len(agg)
 
 
-def outside_use(now, msgs):
+def outside_use(now, msgs, unit=None, known=()):
     """Per hour (UTC slot of the sample's end) over the profile window: the 5h-limit step between consecutive history
-    samples (<= 2 h apart; a drop = a new 5h window, its new value is the step) against the cost of the messages that
-    ended in between (same 5h reset = same window). Median 5h%-per-$ over hours with >= OUT_MIN_USD; an hour is flagged as outside use (another
-    machine, claude.ai) when its step > OUT_RATIO x the expected one and by >= OUT_MIN_PTS points.
-    -> (hours {slot: [d5h, dwk, usd]}, flagged {slot: excess 5h points over the median}, median)."""
+    samples (<= 2 h apart; a drop = a new 5h window, its new value is the step) against the U (message_u of `unit`, plain $ by
+    default) of the messages that ended in between (same 5h reset = same window). Median 5h%-per-U over hours with >= OUT_MIN_USD
+    of U; an hour is flagged as outside use (another machine, claude.ai) when its step > OUT_RATIO x the expected one and by
+    >= OUT_MIN_PTS points. Hours of the `known` windows (read_known_outside) are outside use by the owner's word: they are in
+    `hours` but neither in the median nor flagged.
+    -> (hours {slot: [d5h, dwk, U]}, flagged {slot: excess 5h points over the median}, median, known slots)."""
+    unit = unit or PLAIN_USD
     since = now - PROFILE_DAYS * 86400
-    rows = []
-    try:
-        for line in open(HISTORY):
-            p = line.split()
-            if len(p) >= 5 and p[0].isdigit() and p[1].isdigit() and p[2].isdigit() and p[4].isdigit() and int(p[0]) >= since:
-                rows.append((int(p[0]), int(p[1]), int(p[2]), int(p[4])))   # only rows with the 5h reset (from 2026-11-12): older ones flap between sessions
-    except OSError:
-        pass
-    ends = sorted((v[8], v[1]) for v in msgs.values() if len(v) > 8 and v[8] >= since - 7200)
+    rows = [(r.t, r.wk, r.five, r.five_reset) for r in read_history_rows()
+            if r.five is not None and r.five_reset is not None and r.t >= since and not r.stale]   # only rows with the 5h reset (from 2026-11-12): older ones flap between sessions
+    ends = sorted((v[8], message_u(v, unit)) for v in msgs.values() if len(v) > 8 and v[8] >= since - 7200)
     ts, cum = [e[0] for e in ends], list(itertools.accumulate(e[1] for e in ends))
     def spent(t1, t2):
         i, j = bisect.bisect_right(ts, t1), bisect.bisect_right(ts, t2)
@@ -633,14 +687,15 @@ def outside_use(now, msgs):
         h[0] += ((b[2] - a[2]) if b[3] == a[3] else b[2]) / 100.0      # points of the 5h limit (new window: from 0)
         h[1] += max(0, b[1] - a[1]) / 100.0                                    # points of the weekly limit
         h[2] += spent(a[0], b[0])
-    rs = [h[0] / h[2] for h in H.values() if h[2] >= OUT_MIN_USD]
+    known_slots = set(H) & known_hours(known)
+    rs = [h[0] / h[2] for sl, h in H.items() if h[2] >= OUT_MIN_USD and sl not in known_slots]
     med = median(rs)
     flagged = {}
     if med and len(rs) >= OUT_MIN_HOURS:
         for sl, (d5, dwk, usd) in H.items():
-            if d5 > OUT_RATIO * med * usd + OUT_MIN_PTS:
+            if sl not in known_slots and d5 > OUT_RATIO * med * usd + OUT_MIN_PTS:
                 flagged[sl] = round(d5 - med * usd, 1)
-    return H, flagged, med
+    return H, flagged, med, known_slots
 
 
 def active_rate(items, cov0, cur):
@@ -1053,224 +1108,727 @@ def collect_main():
             now, rel, spd, len(rr), today_s, prof['unit'], prof['billing'], last))
 
 
+# ---- unit U: the limit as a weighted token count (Revision R1 of docs/analysis-model-a2.md, slice 4) ----
+# Per message U = m_f * (alpha * p_read*read + p_in*input + p_w5*write_5m + p_w1*write_1h + p_out*output): p = the price table
+# (Fable has no row: DEFAULT_PRICE, the Sonnet 5 row, is its base and m_fable carries the difference), alpha = the cache-read
+# discount shared by all families, m_f = the family multiplier (Sonnet = 1). Fitted on the 5h limit (segments between observed
+# steps, chained into blocks); the weekly scale k_wk = wk points / U over the weekly segments. Plain $ = alpha 1, every m 1.
+UNIT_FAMILIES = ('opus', 'sonnet', 'haiku', 'fable')    # the family of a model: the first name it contains, anything else = sonnet
+UNIT_REFERENCE = UNIT_FAMILIES.index('sonnet')          # m = 1 by definition
+UNIT_FREE = tuple(f for f in range(len(UNIT_FAMILIES)) if f != UNIT_REFERENCE)
+UNIT_HIGH_EFFORT = ('high', 'xhigh', 'max')             # effort diagnostic: these against medium-or-lower (an unknown '-' included)
+UNIT_FEATURES = len(UNIT_FAMILIES) * 2 * 2              # per bucket: family x effort (high, other) x (cache read $, other $)
+UNIT_FIT_DAYS = 42              # the fit window, anchored at the last history row (decision 7a)
+UNIT_BLOCK_POINTS = {'5h': 10.0, 'wk': 5.0}             # segments are chained into blocks of at least this many points
+UNIT_PRIOR_SD = 0.5             # ridge prior: alpha ~ N(1, sd), log m_f ~ N(0, sd)
+UNIT_BOOTSTRAPS = 200           # day-block bootstrap draws of the CIs (seeded: the same data give the same numbers)
+UNIT_SEED = 1
+UNIT_GATE_CI = 0.10             # a multiplier applies only if its CI excludes 1 by more than this ...
+UNIT_GATE_LOO = 0.03            # ... and it lowers the leave-one-day-out error by at least this share
+UNIT_ACCEPT_LOO = 0.05          # U is used only while its LOO error is this share below plain $ (and alpha's CI lies below 1)
+UNIT_MIN_DAYS, UNIT_MIN_BLOCKS = 5, 20                  # less 5h data than this: no fit, plain $
+UNIT_KWK_DAYS = 14              # k_wk: the weekly segments of the last this many days ...
+UNIT_KWK_MIN_POINTS = 50.0      # ... with at least this many wk points, else the previous scale is kept
+UNIT_RHO_MIN_POINTS = 20.0      # rho needs this many wk points of common segments
+LIMIT_CAP = 10000               # x100: a limit at 100 % cannot rise: a segment that ends there is dropped
+KNOWN_OUTSIDE = os.path.join(ANTH_DIR, 'known-outside.json')   # the owner's list of known outside-use windows (optional, never written)
 
-def burn_fit():
-    """--burn, part 2: a structured token model of the limit, with NO price list. Raw tokens (Mtok) per model family x type
-    (output / cache read / cache write 5m+input / cache write 1h) enter as   limit = sum_g a_g * sum_m sum_k r_k * X[m,k]
-    a_g = scale of a model group (limit points per weighted Mtok), r_k = type ratios relative to cache read (shared by the
-    models, stable), searched on a grid and scored by leave-one-day-out error. The limit LEVEL at every history sample is
-    regressed on the cumulative tokens since the window start (free intercept per weekly / 5h window, weights >= 0): levels
-    are absolute, so no selection on the size of the rise, no gap limit. Then the burn per weighted token unit U is followed
-    in time (mode, UTC block, day; jackknife +-2SE by day; each 5h window). Outside use (another machine) is not removed."""
-    FAM = ('opus', 'sonnet', 'haiku'); TYP = ('out', 'read', 'write5m', 'write1h')
-    T = []                                        # (t, 12 values: per family [out, read, write 5m + input, write 1h] in Mtok)
-    for r in read_tokens():
-        f = 0 if 'opus' in r[1] else 2 if 'haiku' in r[1] else 1
-        v = [x / 1e6 for x in r[5]]
-        x = [0.0] * 12
-        x[f * 4], x[f * 4 + 1], x[f * 4 + 2], x[f * 4 + 3] = v[1], v[2], v[0] + v[3], v[4]
-        T.append((r[0], x))
-    T.sort(key=lambda r: r[0])
-    S = []
+
+@dataclasses.dataclass(frozen=True)
+class Unit:
+    """The weights of U: `alpha` and one multiplier per UNIT_FAMILIES entry; `name` '$' = plain price-table cost, 'U' = fitted."""
+    alpha: float = 1.0
+    multipliers: tuple = (1.0,) * len(UNIT_FAMILIES)
+    name: str = '$'
+
+
+PLAIN_USD = Unit()
+
+
+@dataclasses.dataclass(frozen=True)
+class KnownWindow:
+    """A known outside-use window [start, end) in epoch seconds with the owner's reason (KNOWN_OUTSIDE)."""
+    start: int
+    end: int
+    reason: str
+
+
+@dataclasses.dataclass(frozen=True)
+class Segment:
+    """From one observed step of a limit to a later one: [start, end] epoch seconds, `points` = the rise in whole % (exact)."""
+    start: int
+    end: int
+    points: float
+
+
+@dataclasses.dataclass(frozen=True)
+class Block:
+    """Chained segments of one limit: UTC `day` of the start, limit `points`, `features` = UNIT_FEATURES $ sums over the span."""
+    start: int
+    end: int
+    day: int
+    points: float
+    features: tuple
+
+
+@dataclasses.dataclass
+class FitStats:
+    """Sufficient statistics of the weighted (1/y) least squares over blocks: count, sum y, b = sum x, G = sum x x' / y
+    (x = per family cache read $ then other $), so a fit, a held-out error and a bootstrap draw never revisit the blocks."""
+    n: int
+    y: float
+    b: list
+    gram: list
+
+
+@dataclasses.dataclass
+class UnitFit:
+    """The fit of U on the 5h blocks. `unit` = what the profile uses (the fitted U when accepted, else PLAIN_USD)."""
+    unit: Unit
+    accepted: bool
+    reason: str
+    alpha: float | None = None
+    alpha_ci: tuple | None = None
+    multipliers: dict = dataclasses.field(default_factory=dict)    # family -> {value, ci, applied, used}
+    k_5h: float | None = None
+    loo_u: float | None = None
+    loo_usd: float | None = None
+    blocks: int = 0
+    days: int = 0
+    points: float = 0.0
+    window: tuple | None = None
+
+
+@dataclasses.dataclass
+class UnitScale:
+    """The weekly scale k_wk (% of the weekly limit per U; None under UNIT_KWK_MIN_POINTS) and rho (5h points per wk point)."""
+    k_wk: float | None
+    wk_points: float
+    u: float
+    segments: int
+    days: int
+    rho: float | None
+    rho_points: tuple
+
+
+def family_index(model):
+    """The UNIT_FAMILIES index of a model name (Fable, Opus, Haiku by name; anything else counts as Sonnet)."""
+    m = model or ''
+    return next((i for i, f in enumerate(UNIT_FAMILIES) if f in m and i != UNIT_REFERENCE), UNIT_REFERENCE)
+
+
+def token_parts(model, tokens):
+    """(family index, cache read $, every other type $) of `tokens` = [input, output, cache_read, cache_write_5m, cache_write_1h]
+    at the price table (price_for)."""
+    p = price_for(model)
+    read = tokens[2] * p[2] / 1e6
+    other = (tokens[0] * p[0] + tokens[1] * p[1] + tokens[3] * p[3] + tokens[4] * p[4]) / 1e6
+    return family_index(model), read, other
+
+
+def unit_coefficients(unit):
+    """The 8 weights of U on the per-family (cache read $, other $) sums: m_f * alpha, m_f."""
+    return [c for m in unit.multipliers for c in (m * unit.alpha, m)]
+
+
+def fold_effort(features):
+    """UNIT_FEATURES sums -> 8: per family (cache read $, other $) over both effort groups."""
+    return [features[(f * 2) * 2 + k] + features[(f * 2 + 1) * 2 + k] for f in range(len(UNIT_FAMILIES)) for k in (0, 1)]
+
+
+def unit_of(features, unit):
+    """U of UNIT_FEATURES sums."""
+    return sum(c * x for c, x in zip(unit_coefficients(unit), fold_effort(features)))
+
+
+def effort_units(features, unit):
+    """(U at high effort, U at medium-or-lower effort) of UNIT_FEATURES sums."""
+    c = unit_coefficients(unit)
+    return tuple(sum(c[f * 2 + k] * features[(f * 2 + e) * 2 + k] for f in range(len(UNIT_FAMILIES)) for k in (0, 1)) for e in (0, 1))
+
+
+def message_u(record, unit):
+    """U of one message record of the analyzer state (scan: [slot, cost, model, input, output, cache_read, cache_write, ..., w1 at 9]).
+    Plain $ is the record's own cost, so the $ fallback reproduces the price-table profile exactly."""
+    if unit == PLAIN_USD:
+        return record[1]
+    w1 = record[9] if len(record) > 9 else 0
+    f, read, other = token_parts(record[2], [record[3], record[4], record[5], record[6] - w1, w1])
+    return unit.multipliers[f] * (unit.alpha * read + other)
+
+
+def token_axis_paths():
+    """The token axes of this account: this machine's TOKENS and the imported TOKENS@<host> (their use counts as mine)."""
+    return [TOKENS] + sorted(glob.glob(TOKENS + '@*'))
+
+
+def unit_buckets(paths):
+    """{5-min bucket index: UNIT_FEATURES $ sums} from the token axes `paths` (model and token type kept, unlike the frozen cost)."""
+    buckets = {}
+    for path in paths:
+        for r in read_tokens(path):
+            f, read, other = token_parts(r[1], r[5])
+            v = buckets.setdefault(r[0] // TOK_BUCKET, [0.0] * UNIT_FEATURES)
+            i = (f * 2 + (0 if r[2] in UNIT_HIGH_EFFORT else 1)) * 2
+            v[i] += read; v[i + 1] += other
+    return buckets
+
+
+def span_features(buckets, t1, t2):
+    """UNIT_FEATURES sums over [t1, t2]: each bucket weighted by its overlap with the span."""
+    out = [0.0] * UNIT_FEATURES
+    for b in range(t1 // TOK_BUCKET, (t2 - 1) // TOK_BUCKET + 1):
+        v = buckets.get(b)
+        ov = min(t2, (b + 1) * TOK_BUCKET) - max(t1, b * TOK_BUCKET)
+        if v is not None and ov > 0:
+            fr = ov / TOK_BUCKET
+            for i, x in enumerate(v):
+                out[i] += x * fr
+    return out
+
+
+def read_known_outside(path=None):
+    """The owner's known outside-use windows: KNOWN_OUTSIDE = {"windows": [{"start": "2026-11-12T04:00:00Z", "end": "...",
+    "reason": "..."}]} (UTC, ISO 8601). A missing file = none; an entry that does not parse is skipped (said on stderr)."""
+    path = path or KNOWN_OUTSIDE
     try:
-        for line in open(HISTORY):
-            p = line.split()
-            if len(p) >= 4 and p[0].isdigit() and p[1].isdigit() and p[3].isdigit():
-                S.append((int(p[0]), int(p[1]) / 100.0, int(p[2]) / 100.0 if p[2].isdigit() else None, int(p[3]),
-                          int(p[4]) if len(p) > 4 and p[4].isdigit() else 0))
-    except OSError:
-        return
-    if not T or not S:
-        return
-    times = [r[0] for r in T]
-
-    def mk_cum(val, ng):                          # val(i) -> ng contributions of bucket i; cum(t) -> cumulative per group
-        P = [[0.0] * (len(T) + 1) for _ in range(ng)]
-        for i in range(len(T)):
-            v = val(i)
-            for g in range(ng):
-                P[g][i + 1] = P[g][i] + v[g]
-
-        def cum(t):
-            i = bisect.bisect_right(times, t - TOK_BUCKET)
-            out = [P[g][i] for g in range(ng)]
-            if i < len(T) and times[i] < t:
-                fr = (t - times[i]) / TOK_BUCKET
-                out = [o + (P[g][i + 1] - P[g][i]) * fr for g, o in enumerate(out)]
-            return out
-        return cum
-
-    def solve(X, y, w, iters=300):                # per-window centering, nonneg coordinate descent; weights, intercepts
-        m = len(X[0])
-        grp = collections.defaultdict(list)
-        for i, k in enumerate(w):
-            grp[k].append(i)
-        Xc = [r[:] for r in X]; yc = y[:]
-        for ids in grp.values():
-            ym = sum(y[i] for i in ids) / len(ids)
-            xm = [sum(X[i][j] for i in ids) / len(ids) for j in range(m)]
-            for i in ids:
-                yc[i] = y[i] - ym
-                Xc[i] = [X[i][j] - xm[j] for j in range(m)]
-        G = [[sum(r[a] * r[b] for r in Xc) for b in range(m)] for a in range(m)]
-        c = [sum(r[a] * yv for r, yv in zip(Xc, yc)) for a in range(m)]
-        b = [0.0] * m
-        for _ in range(iters):
-            for a in range(m):
-                if G[a][a] > 1e-12:
-                    b[a] = max(0.0, (c[a] - sum(G[a][k] * b[k] for k in range(m) if k != a)) / G[a][a])
-        icp = {k: sum(y[i] - sum(bj * xj for bj, xj in zip(b, X[i])) for i in ids) / len(ids) for k, ids in grp.items()}
-        return b, icp
-
-    def err(X, y, w, b, icp, ids):
-        e = [(y[i] - sum(bj * xj for bj, xj in zip(b, X[i])) - icp.get(w[i], 0.0)) ** 2 for i in ids]
-        return (sum(e) / len(e)) ** .5
-
-    def loo_rmse(X, y, w, d, days):
-        e = []
-        for dd in days:
-            tr = [i for i in range(len(y)) if d[i] != dd]; te = [i for i in range(len(y)) if d[i] == dd]
-            bb, ii = solve([X[i] for i in tr], [y[i] for i in tr], [w[i] for i in tr])
-            e += [(y[i] - sum(bj * xj for bj, xj in zip(bb, X[i])) - ii.get(w[i], 0.0)) ** 2 for i in te]
-        return (sum(e) / len(e)) ** .5
-
-    rows = [s for s in S if s[1] is not None]
-    w = [s[3] for s in rows]; y = [s[1] for s in rows]; d = [s[0] // 86400 for s in rows]
-    days = sorted(set(d)); allids = range(len(rows))
-    cumall = mk_cum(lambda i: T[i][1], 12)
-    C = [cumall(s[0]) for s in rows]                       # cumulative Mtok, 12 per sample
-    tot = [C[-1][j] - C[0][j] for j in range(12)]
-    print('\n== token model: weekly limit level vs cumulative raw tokens (limit points per Mtok; no prices)')
-    print(' tokens in the span, Mtok:  %s' % '   '.join('%s: %s' % (FAM[m], ' '.join('%s %.1f' % (TYP[k], tot[m * 4 + k]) for k in range(4))) for m in range(3)))
-    print(' %d samples, %d window(s), %d days (rmse in limit points; LOO = leave one day out)' % (len(rows), len(set(w)), len(days)))
-    ref = []
-    X12 = C
-    b12, i12 = solve(X12, y, w, 800)
-    ref.append(('free 12 weights (model x type)', err(X12, y, w, b12, i12, allids), loo_rmse(X12, y, w, d, days) if len(days) >= 3 else None))
-    Xa = [[sum(c)] for c in C]
-    ba, ia = solve(Xa, y, w)
-    ref.append(('every token alike', err(Xa, y, w, ba, ia, allids), loo_rmse(Xa, y, w, d, days) if len(days) >= 3 else None))
-    GROUPS = [('one scale for all models', [[0, 1, 2]]), ('opus+sonnet | haiku', [[0, 1], [2]]), ('opus | sonnet | haiku', [[0], [1], [2]])]
-    G_OUT, G_W5, G_W1 = (0, 10, 100), (0, 10, 30), (30, 100, 300, 1000)
-    res = []
-    for gname, groups in GROUPS:
-        for ro, r5, r1 in itertools.product(G_OUT, G_W5, G_W1):
-            r = (ro, 1.0, r5, r1)
-            X = [[sum(c[m * 4 + k] * r[k] for m in g for k in range(4)) for g in groups] for c in C]
-            b, icp = solve(X, y, w)
-            lo = loo_rmse(X, y, w, d, days) if len(days) >= 3 else err(X, y, w, b, icp, allids)
-            res.append((lo, err(X, y, w, b, icp, allids), gname, groups, r, b))
-    res.sort(key=lambda r: r[0])
-    for nm, e, lo in ref:
-        print('   reference: %-32s rmse %.2f  LOO %s' % (nm, e, '%.2f' % lo if lo is not None else '-'))
-    print(' structured model, best 5 (type ratios to cache read = 1):')
-    for lo, e, gname, groups, r, b in res[:5]:
-        print('   %-26s out %-4g write5m %-3g write1h %-4g | rmse %.2f LOO %.2f | scales %s' % (
-            gname, r[0], r[2], r[3], e, lo, '  '.join('%s %.4f' % ('+'.join(FAM[m] for m in g), bv) for g, bv in zip(groups, b))))
-    print(' best per model grouping (are the model scales different?):')
-    for gname, _ in GROUPS:
-        r0 = next(r for r in res if r[2] == gname)
-        print('   %-26s rmse %.2f LOO %.2f | scales %s' % (gname, r0[1], r0[0], '  '.join(
-            '%s %.4f' % ('+'.join(FAM[m] for m in g), bv) for g, bv in zip(r0[3], r0[5]))))
-    print(' what the data can pin down (best LOO when one ratio is fixed; a flat row = not identified):')
-    for nm, ix, grid in (('output', 0, G_OUT), ('cache write 5m', 2, G_W5), ('cache write 1h', 3, G_W1)):
-        print('   %-15s %s' % (nm, '  '.join('%g: %.2f' % (v, min(r[0] for r in res if r[4][ix] == v)) for v in grid)))
-    lo, e, gname, groups, r, b = res[0]
-    wt = [0.0] * 12
-    for g, bv in zip(groups, b):
-        for m in g:
-            for k in range(4):
-                wt[m * 4 + k] = bv * r[k]
-    print(' best model weights, limit points per Mtok:')
-    for m in range(3):
-        print('   %-7s %s' % (FAM[m], '   '.join('%s %.4f' % (TYP[k], wt[m * 4 + k]) for k in range(4))))
-    print(' (output/read/write cumulative curves correlate at ~0.999: the data pin down a weighted sum much better than the single')
-    print('  ratios, so read a ratio at the grid edge or a flat row as "not measured", and refit after the mix varies more)')
-    unit = lambda i: sum(wt[k] * T[i][1][k] for k in range(12))        # limit points of the weekly limit per bucket
-    print('\n== limit burn per token unit over time (unit U = tokens weighted by the best model above; 1.00 = average)')
-    DOW = 'Mon Tue Wed Thu Fri Sat Sun'.split()
-    keys_all = {'mode': lambda t: mode_of(t), 'UTC 4h block': lambda t: (t // 3600 % 24) // 4, 'day': lambda t: t // 86400}
-    lab = {'mode': lambda k: ('eco', 'normal', 'peak')[k], 'UTC 4h block': lambda k: '%02d-%02d' % (k * 4, k * 4 + 4),
-           'day': lambda k: '%s %s' % (datetime.date.fromtimestamp(k * 86400).isoformat(), DOW[(k + 3) % 7])}
-    cum1 = mk_cum(lambda i: [unit(i)], 1)
-    X1 = [cum1(s[0]) for s in rows]
-    b1, i1 = solve(X1, y, w)
-    for gname, kf in keys_all.items():
-        used = sorted({kf(r[0]) for r in T if unit(T.index(r)) > 0}) if False else sorted({kf(t) for t, x in T if t >= rows[0][0] - 86400 * 8})
-        ix = {k: j for j, k in enumerate(used)}
-        cumg = mk_cum(lambda i: [unit(i) if kf(T[i][0]) == k else 0.0 for k in used], len(used))
-        X = [cumg(s[0]) for s in rows]
-        tot = [X[-1][j] - X[0][j] for j in range(len(used))]
-        keep = [j for j in range(len(used)) if tot[j] > 1e-9]
-        if len(keep) < 2:
-            continue
-        Xk = [[r[j] for j in keep] for r in X]
-        bg, _ = solve(Xk, y, w)
-        se = None
-        if len(days) >= 3 and gname != 'day':
-            jk = []
-            for dd in days:
-                ids = [i for i in range(len(rows)) if d[i] != dd]
-                jk.append(solve([Xk[i] for i in ids], [y[i] for i in ids], [w[i] for i in ids])[0])
-            mu = [sum(j[a] for j in jk) / len(jk) for a in range(len(keep))]
-            se = [((len(jk) - 1) / len(jk) * sum((j[a] - mu[a]) ** 2 for j in jk)) ** .5 for a in range(len(keep))]
-        print(' %s (overall x1.00 = %.3f pts per U)' % (gname, b1[0]))
-        for a, j in enumerate(keep):
-            print('   %-14s U %7.1f  x%.2f%s' % (lab[gname](used[j]), tot[j], bg[a] / b1[0] if b1[0] else 0,
-                  '' if se is None else '  +-%.2f' % (2 * se[a] / b1[0] if b1[0] else 0)))
-    print('\n 5h windows (each separately): burn of the 5h limit per weekly-weighted token unit U, x1.00 = median window')
-    byw = collections.defaultdict(list)
-    for s in S:
-        if s[4] and s[2] is not None:
-            byw[s[4]].append(s)
+        with open(path) as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError) as e:
+        print('%s not read: %s' % (path, e), file=sys.stderr)
+        return []
     out = []
-    for r5, v in sorted(byw.items()):
-        lv = [s[2] for s in v]
-        if len(v) < 6 or max(lv) - min(lv) < 5:
+    for entry in (data.get('windows') if isinstance(data, dict) else None) or []:
+        try:
+            start, end = int(iso_ts(entry['start'])), int(iso_ts(entry['end']))
+            if end <= start:
+                raise ValueError('end %r is not after start %r' % (entry['end'], entry['start']))
+            out.append(KnownWindow(start, end, str(entry.get('reason') or '')))
+        except (KeyError, TypeError, ValueError, AttributeError) as e:
+            print('%s: entry %r skipped: %s' % (path, entry, e), file=sys.stderr)
+    return out
+
+
+def known_hours(windows):
+    """The epoch hours (epoch // 3600) that overlap the known windows."""
+    return {h for w in windows for h in range(w.start // 3600, (w.end - 1) // 3600 + 1)}
+
+
+def limit_segments(rows, limit, excluded=(), until=None, since=None):
+    """Chains of Segment of one limit ('wk' / '5h') from the history rows (read_history_rows, flags set). A segment runs from one
+    observed step (a rise between two consecutive rows of one window) to the next; a chain is a run of segments end to start.
+    The chain breaks at: a stale row, a sampling gap > BURN_MAX_GAP, a change of the window (wk: another or unknown wk_reset;
+    5h: same_five_window - both 5h resets known and equal), a drop (a credited reset), an unknown 5h level. A segment is dropped
+    (and the chain breaks) when it ends at the cap (LIMIT_CAP), overlaps an `excluded` (start, end) span, ends after `until`
+    (the end of the token axis) or starts before `since`."""
+    level = (lambda r: r.wk) if limit == 'wk' else (lambda r: r.five)
+    same = (lambda a, b: a.wk_reset is not None and a.wk_reset == b.wk_reset) if limit == 'wk' else same_five_window
+    chains, chain, start = [], [], None
+
+    def cut():
+        nonlocal chain
+        if chain:
+            chains.append(chain)
+        chain = []
+
+    for a, b in zip(rows, rows[1:]):
+        if (a.stale or b.stale or level(a) is None or level(b) is None or not 0 < b.t - a.t <= BURN_MAX_GAP
+                or not same(a, b) or level(b) < level(a)):
+            start = None
+            cut()
             continue
-        dx = cum1(v[-1][0])[0] - cum1(v[0][0])[0]
-        if dx > 0:
-            out.append((v[0][0], lv[-1] - lv[0], dx))
-    if out:
-        med = sorted(o[1] / o[2] for o in out)[len(out) // 2]
-        for t0, dy, dx in out:
-            dtm = datetime.datetime.fromtimestamp(t0, datetime.timezone.utc)
-            print('   %s %s  +%4.1f pts of 5h  U %5.1f  x%.2f' % (dtm.strftime('%m-%d %H:%M'), DOW[dtm.weekday()], dy, dx, dy / dx / med))
-    print(' no +-: too few days; groups with U ~ 0 are dropped; x is relative, the unit itself is a fitted number (see weights above).')
+        if level(b) == level(a):
+            continue
+        if start is not None:
+            seg = Segment(start.t, b.t, (level(b) - level(start)) / 100.0)
+            if (level(b) >= LIMIT_CAP or (until is not None and seg.end > until) or (since is not None and seg.start < since)
+                    or any(seg.start < e and s < seg.end for s, e in excluded)):
+                cut()
+                start = None if level(b) >= LIMIT_CAP else b
+                continue
+            chain.append(seg)
+        start = b
+    cut()
+    return chains
 
 
-def burn_report():
-    """--burn: does the burn rate (limit % per $) differ by hour / mode / weekday / day? Read-only, from the two raw axes
-    (HISTORY + TOKENS): every interval between consecutive samples of ONE weekly window (<= 90 min) is spread over its
-    hours by the cost spent in them. Index 1.00 = the average. The limit has whole-% resolution (1% of the week ~ $10),
-    so a group needs a few $100 before its index means anything; the CI is a bootstrap over whole days."""
-    global MODEMAP
-    try:                                                          # the modes the status line shows (profile line 5), else the default schedule
-        l5 = open(OUT).read().split('\n')[4].strip()
-        MODEMAP = [int(c) for c in l5] if len(l5) == SLOTS and l5.isdigit() else None
-    except (OSError, IndexError, ValueError):
-        MODEMAP = None
-    B = collections.defaultdict(float)
-    for r in read_tokens():
-        B[r[0] // TOK_BUCKET] += sum(x * y for x, y in zip(r[5], price_for(r[1]))) / 1e6
-    S = []
+def feature_chains(chains, buckets):
+    """The chains with the UNIT_FEATURES sums of every segment: [(Segment, features)]; a segment without any token (another
+    machine, or no token data) is dropped and splits its chain."""
+    out = []
+    for chain in chains:
+        part = []
+        for seg in chain:
+            x = span_features(buckets, seg.start, seg.end)
+            if sum(x) <= 0:
+                if part:
+                    out.append(part)
+                part = []
+                continue
+            part.append((seg, x))
+        if part:
+            out.append(part)
+    return out
+
+
+def segment_blocks(chains, min_points):
+    """Blocks of at least `min_points` from feature_chains: consecutive segments of a chain are summed until the block holds
+    min_points; a shorter tail joins the chain's previous block; a chain with fewer points in all gives no block."""
+    blocks = []
+    for chain in chains:
+        mine, cur = [], None
+        for seg, x in chain:
+            cur = [seg.start, seg.end, seg.points, list(x)] if cur is None else [cur[0], seg.end, cur[2] + seg.points, [a + b for a, b in zip(cur[3], x)]]
+            if cur[2] >= min_points:
+                mine.append(cur)
+                cur = None
+        if cur is not None and mine:
+            last = mine[-1]
+            mine[-1] = [last[0], cur[1], last[2] + cur[2], [a + b for a, b in zip(last[3], cur[3])]]
+        blocks += [Block(s, e, s // 86400, p, tuple(x)) for s, e, p, x in mine]
+    return blocks
+
+
+def fit_stats(blocks):
+    """{day: FitStats} of the blocks (x = fold_effort of the features)."""
+    out = {}
+    for blk in blocks:
+        x = fold_effort(blk.features)
+        s = out.setdefault(blk.day, FitStats(0, 0.0, [0.0] * len(x), [[0.0] * len(x) for _ in x]))
+        s.n += 1; s.y += blk.points
+        for i, xi in enumerate(x):
+            s.b[i] += xi
+            for j, xj in enumerate(x):
+                s.gram[i][j] += xi * xj / blk.points
+    return out
+
+
+def stats_sum(day_stats, counts):
+    """FitStats of the days counted `counts` times ({day: times})."""
+    any_stats = next(iter(day_stats.values()))
+    size = len(any_stats.b)
+    out = FitStats(0, 0.0, [0.0] * size, [[0.0] * size for _ in range(size)])
+    for day, times in counts.items():
+        s = day_stats.get(day)
+        if s is None or not times:
+            continue
+        out.n += s.n * times; out.y += s.y * times
+        for i in range(size):
+            out.b[i] += s.b[i] * times
+            row, src = out.gram[i], s.gram[i]
+            for j in range(size):
+                row[j] += src[j] * times
+    return out
+
+
+def weighted_error(stats, c):
+    """sum over the blocks of (y - x.c)^2 / y: the weighted squared error of the weights c."""
+    gc = [sum(g * cj for g, cj in zip(row, c)) for row in stats.gram]
+    return stats.y - 2 * sum(bi * ci for bi, ci in zip(stats.b, c)) + sum(ci * gi for ci, gi in zip(c, gc))
+
+
+def usd_fit(stats):
+    """The one scale on plain $ (y = k * $, weight 1/y) -> the 8 weights k, ..., k (no cost: all 0)."""
+    den = sum(map(sum, stats.gram))
+    return [sum(stats.b) / den if den > 0 else 0.0] * len(stats.b)
+
+
+def unit_theta_weights(theta, free):
+    """The weights c (8) and dc/dtheta (8 x P) of theta = (log k, alpha, log m of the `free` families)."""
+    k, alpha = math.exp(theta[0]), theta[1]
+    m = [1.0] * len(UNIT_FAMILIES)
+    for j, f in enumerate(free):
+        m[f] = math.exp(theta[2 + j])
+    c, jac = [], []
+    for f in range(len(UNIT_FAMILIES)):
+        cr, co = k * m[f] * alpha, k * m[f]
+        c += [cr, co]
+        jac.append([cr, k * m[f]] + [cr if g == f else 0.0 for g in free])
+        jac.append([co, 0.0] + [co if g == f else 0.0 for g in free])
+    return c, jac
+
+
+def unit_solve(stats, free):
+    """The MAP fit of U on the stats: weighted least squares (weight 1/y) plus the ridge prior alpha ~ N(1, UNIT_PRIOR_SD),
+    log m_f ~ N(0, UNIT_PRIOR_SD) for the `free` families (others m = 1), alpha >= 0. The noise scale of the data term is the
+    residual variance per unit weight: first of the plain-$ fit, then of the U fit itself (a second pass), so a misfit of $ does
+    not inflate the prior. -> (k, alpha, [m per family])."""
+    k0 = usd_fit(stats)[0]
+    if k0 <= 0:
+        return 0.0, 1.0, [1.0] * len(UNIT_FAMILIES)
+    s2 = max(weighted_error(stats, usd_fit(stats)) / max(stats.n - 1, 1), 1e-12)
+    theta = [math.log(k0), 1.0] + [0.0] * len(free)
+    for _ in range(2):
+        theta = unit_map(stats, free, s2, theta)
+        s2 = max(weighted_error(stats, unit_theta_weights(theta, free)[0]) / max(stats.n - len(theta), 1), 1e-12)
+    k = math.exp(theta[0])
+    m = [1.0] * len(UNIT_FAMILIES)
+    for j, f in enumerate(free):
+        m[f] = math.exp(theta[2 + j])
+    return k, theta[1], m
+
+
+def unit_map(stats, free, s2, theta):
+    """Levenberg-Marquardt from `theta` = (log k, alpha, log m of `free`) on weighted_error / s2 + the ridge prior; alpha is
+    kept >= 0. -> the final theta."""
+    sd2 = UNIT_PRIOR_SD ** 2
+
+    def objective(theta):
+        c, _ = unit_theta_weights(theta, free)
+        return weighted_error(stats, c) / s2 + (theta[1] - 1) ** 2 / sd2 + sum(t * t for t in theta[2:]) / sd2
+
+    value, lam, size = objective(theta), 1e-3, len(theta)
+    for _ in range(200):
+        c, jac = unit_theta_weights(theta, free)
+        resid = [sum(g * cj for g, cj in zip(row, c)) - bi for row, bi in zip(stats.gram, stats.b)]     # G c - b
+        grad = [2 * sum(jac[i][p] * resid[i] for i in range(len(c))) / s2 for p in range(size)]
+        gj = [[sum(stats.gram[i][j] * jac[j][p] for j in range(len(c))) for p in range(size)] for i in range(len(c))]
+        hess = [[2 * sum(jac[i][p] * gj[i][q] for i in range(len(c))) / s2 for q in range(size)] for p in range(size)]
+        grad[1] += 2 * (theta[1] - 1) / sd2; hess[1][1] += 2 / sd2
+        for p in range(2, size):
+            grad[p] += 2 * theta[p] / sd2; hess[p][p] += 2 / sd2
+        improved = False
+        while lam < 1e12:
+            step = solve([[hess[p][q] + (lam * (hess[p][p] + 1e-12) if p == q else 0.0) for q in range(size)] for p in range(size)],
+                         [-g for g in grad])
+            if step is None:
+                lam *= 10
+                continue
+            trial = [t + s for t, s in zip(theta, step)]
+            trial[1] = max(trial[1], 0.0)
+            new = objective(trial)
+            if new < value:
+                improved, done = True, value - new < 1e-10 * (1 + value)
+                theta, value, lam = trial, new, max(lam / 3, 1e-9)
+                break
+            lam *= 4
+        if not improved or done:
+            break
+    return theta
+
+
+def unit_weights(fit):
+    """The 8 weights k * m_f * alpha, k * m_f of a unit_solve result."""
+    k, alpha, m = fit
+    return [c for mf in m for c in (k * mf * alpha, k * mf)]
+
+
+def leave_one_day_out(day_stats, weights_of):
+    """sqrt(mean over the blocks of (y - pred)^2 / y) where every day is predicted by `weights_of(stats of the other days)`."""
+    err = n = 0.0
+    for day in day_stats:
+        train = stats_sum(day_stats, {d: 1 for d in day_stats if d != day})
+        err += weighted_error(day_stats[day], weights_of(train)); n += day_stats[day].n
+    return math.sqrt(max(err, 0.0) / n) if n else None
+
+
+def day_bootstrap(day_stats, fit_of, rnd):
+    """UNIT_BOOTSTRAPS draws of `fit_of(stats)` over whole days drawn with replacement."""
+    days = sorted(day_stats)
+    return [fit_of(stats_sum(day_stats, collections.Counter(rnd.choice(days) for _ in days))) for _ in range(UNIT_BOOTSTRAPS)]
+
+
+def ci90(values):
+    """(5th, 95th percentile) of the values (as burn_ci), None when there are none."""
+    vals = sorted(values)
+    return (vals[int(.05 * len(vals))], vals[min(int(.95 * len(vals)), len(vals) - 1)]) if vals else None
+
+
+def unit_blocks(rows, buckets, known):
+    """The 5h blocks of the fit window (UNIT_FIT_DAYS before the last history row), the known windows skipped. -> (blocks,
+    (window start, end))."""
+    end = rows[-1].t if rows else 0
+    since = end - UNIT_FIT_DAYS * 86400
+    until = (max(buckets) + 1) * TOK_BUCKET if buckets else None
+    chains = limit_segments(rows, '5h', [(w.start, w.end) for w in known], until, since)
+    return segment_blocks(feature_chains(chains, buckets), UNIT_BLOCK_POINTS['5h']), (since, end)
+
+
+def unit_fit(blocks, window=None):
+    """Revision R1: fit U on the 5h blocks, gate the multipliers and run the acceptance test -> UnitFit. Multipliers: all free
+    families fitted with the prior; one applies only if its bootstrap CI excludes 1 by > UNIT_GATE_CI and dropping it raises
+    the LOO error by >= UNIT_GATE_LOO. Accepted when the LOO error of U is >= UNIT_ACCEPT_LOO below one scale on plain $ and
+    alpha's CI lies below 1; otherwise the unit is plain $ (alpha 1, m 1)."""
+    day_stats = fit_stats(blocks)
+    base = UnitFit(PLAIN_USD, False, '', blocks=len(blocks), days=len(day_stats), points=round(sum(b.points for b in blocks), 1),
+                   window=window)
+    if len(day_stats) < UNIT_MIN_DAYS or len(blocks) < UNIT_MIN_BLOCKS:
+        base.reason = 'too little 5h data: %d blocks over %d days (need %d over %d)' % (len(blocks), len(day_stats), UNIT_MIN_BLOCKS, UNIT_MIN_DAYS)
+        return base
+    loo = {}
+
+    def loo_of(free):
+        if free not in loo:
+            loo[free] = leave_one_day_out(day_stats, lambda s: unit_weights(unit_solve(s, free)))
+        return loo[free]
+
+    full = unit_solve(stats_sum(day_stats, {d: 1 for d in day_stats}), UNIT_FREE)
+    draws = day_bootstrap(day_stats, lambda s: unit_solve(s, UNIT_FREE), random.Random(UNIT_SEED))
+    m_ci = {f: ci90([d[2][f] for d in draws]) for f in UNIT_FREE}
+    passing = tuple(f for f in UNIT_FREE if m_ci[f][0] > 1 + UNIT_GATE_CI or m_ci[f][1] < 1 - UNIT_GATE_CI)
+    free = tuple(f for f in passing if loo_of(passing) <= (1 - UNIT_GATE_LOO) * loo_of(tuple(g for g in passing if g != f)))
+    final = unit_solve(stats_sum(day_stats, {d: 1 for d in day_stats}), free)
+    alpha_ci = ci90([d[1] for d in day_bootstrap(day_stats, lambda s: unit_solve(s, free), random.Random(UNIT_SEED + 1))])
+    loo_u, loo_usd = loo_of(free), leave_one_day_out(day_stats, usd_fit)
+    reasons = []
+    if not (loo_u is not None and loo_usd and loo_u <= (1 - UNIT_ACCEPT_LOO) * loo_usd):
+        reasons.append('LOO of U %s is not %d %% below plain $ %s' % (hyp_round(loo_u), UNIT_ACCEPT_LOO * 100, hyp_round(loo_usd)))
+    if not alpha_ci[1] < 1:
+        reasons.append("alpha's CI %.2f..%.2f does not lie below 1" % alpha_ci)
+    accepted = not reasons
+    multipliers = {UNIT_FAMILIES[f]: {'value': round(full[2][f], 3), 'ci': [round(x, 3) for x in m_ci[f]],     # every family free
+                                      'applied': f in free, 'used': round(final[2][f], 3) if accepted and f in free else 1.0}   # the gated fit
+                   for f in UNIT_FREE}
+    unit = Unit(final[1], tuple(final[2]), 'U') if accepted else PLAIN_USD
+    return dataclasses.replace(base, unit=unit, accepted=accepted, reason='accepted' if accepted else '; '.join(reasons),
+                               alpha=final[1], alpha_ci=alpha_ci, multipliers=multipliers, k_5h=final[0], loo_u=loo_u, loo_usd=loo_usd)
+
+
+def five_points_in(rows, times, seg):
+    """The 5h points used during a weekly segment: the 5h steps of its rows (a 5h rollover counts the new window's level);
+    None when a row lacks the 5h level or reset, or sits at the cap."""
+    span = rows[bisect.bisect_left(times, seg.start):bisect.bisect_right(times, seg.end)]
+    if len(span) < 2 or any(r.five is None or not r.five_reset or r.five >= LIMIT_CAP for r in span):
+        return None
+    points = sum((q.five - p.five) if same_five_window(p, q) else q.five for p, q in zip(span, span[1:]))
+    return points / 100.0 if points >= 0 else None
+
+
+def unit_scale(rows, buckets, unit, excluded):
+    """k_wk = wk points / U over the weekly segments of the last UNIT_KWK_DAYS days (None under UNIT_KWK_MIN_POINTS) and rho =
+    5h points / wk points over the weekly segments of the fit window whose 5h data are complete; `excluded` = (start, end) spans
+    of outside use. Anchored at the last history row, like the fit. -> UnitScale."""
+    end = rows[-1].t if rows else 0
+    until = (max(buckets) + 1) * TOK_BUCKET if buckets else None
+    chains = feature_chains(limit_segments(rows, 'wk', excluded, until, end - UNIT_FIT_DAYS * 86400), buckets)
+    times = [r.t for r in rows]
+    points = u = five = wk = 0.0
+    n, days = 0, set()
+    for chain in chains:
+        for seg, x in chain:
+            if seg.start >= end - UNIT_KWK_DAYS * 86400:
+                points += seg.points; u += unit_of(x, unit); n += 1; days.add(seg.start // 86400)
+            got = five_points_in(rows, times, seg)
+            if got is not None:
+                five += got; wk += seg.points
+    k_wk = points / u if points >= UNIT_KWK_MIN_POINTS and u > 0 else None
+    return UnitScale(k_wk, round(points, 1), u, n, len(days), five / wk if wk >= UNIT_RHO_MIN_POINTS else None, (round(five, 1), round(wk, 1)))
+
+
+def effort_diagnostic(blocks, unit):
+    """R1 decision 4a (diagnostic only): 5h points per U at high effort over medium-or-lower, y = a * U_high + b * U_other
+    (weight 1/y, a, b >= 0), the ratio a / b with a day-block bootstrap CI and the high share of U; None when a group has no U."""
+    pairs = [(blk, effort_units(blk.features, unit)) for blk in blocks]
+    if not pairs or not all(sum(p[1][e] for p in pairs) > 0 for e in (0, 1)):
+        return None
+    day_stats = {}
+    for blk, x in pairs:
+        s = day_stats.setdefault(blk.day, FitStats(0, 0.0, [0.0, 0.0], [[0.0, 0.0], [0.0, 0.0]]))
+        s.n += 1; s.y += blk.points
+        for i in (0, 1):
+            s.b[i] += x[i]
+            for j in (0, 1):
+                s.gram[i][j] += x[i] * x[j] / blk.points
+
+    def ratio(stats):
+        c = solve([row[:] for row in stats.gram], stats.b[:])
+        if c is None or min(c) < 0:
+            single = [[stats.b[0] / stats.gram[0][0] if stats.gram[0][0] > 0 else 0.0, 0.0],
+                      [0.0, stats.b[1] / stats.gram[1][1] if stats.gram[1][1] > 0 else 0.0]]
+            c = min(single, key=lambda w: weighted_error(stats, w))
+        return c[0] / c[1] if c[1] > 0 else None
+
+    value = ratio(stats_sum(day_stats, {d: 1 for d in day_stats}))
+    draws = [r for r in day_bootstrap(day_stats, ratio, random.Random(UNIT_SEED + 2)) if r is not None]
+    share = sum(p[1][0] for p in pairs) / sum(p[1][0] + p[1][1] for p in pairs)
+    return {'ratio': value, 'ci': ci90(draws), 'high_share': share, 'blocks': len(pairs)}
+
+
+def unit_json(fit, scale):
+    """The `unit` block of profile.json."""
+    r = lambda v, d=4: None if v is None else round(v, d)
+    return {'used': fit.unit.name, 'accepted': fit.accepted, 'reason': fit.reason,
+            'alpha': {'value': r(fit.alpha, 3), 'ci': [round(x, 3) for x in fit.alpha_ci] if fit.alpha_ci else None, 'used': fit.unit.alpha},
+            'reference': UNIT_FAMILIES[UNIT_REFERENCE], 'multipliers': fit.multipliers,
+            'prices': 'price table; fable has no row: DEFAULT_PRICE (the sonnet-5 row) is its base, m_fable carries the difference',
+            'k_5h': r(fit.k_5h, 5), 'rho': r(scale.rho, 3) if scale else None,
+            'rho_points (5h, wk)': list(scale.rho_points) if scale else None,
+            'k_wk': r(scale.k_wk, 6) if scale else None, 'k_wk_points': scale.wk_points if scale else None,
+            'k_wk_segments': scale.segments if scale else None, 'k_wk_days': UNIT_KWK_DAYS,
+            'loo_u': r(fit.loo_u), 'loo_usd': r(fit.loo_usd), 'fit_days': fit.days, 'blocks': fit.blocks, 'block_points': fit.points,
+            'fit_window_days': UNIT_FIT_DAYS, 'bootstraps': UNIT_BOOTSTRAPS, 'seed': UNIT_SEED}
+
+
+def unit_from_profile(path=None):
+    """The accepted unit of profile.json (`unit.used` == 'U'), else PLAIN_USD (no profile, $ fallback, an old profile)."""
     try:
-        for line in open(HISTORY):
-            p = line.split()
-            if len(p) >= 4 and p[0].isdigit() and p[1].isdigit() and p[3].isdigit():
-                S.append((int(p[0]), int(p[1]), int(p[2]) if p[2].isdigit() else None, int(p[3])))
-    except OSError:
-        pass
+        with open(path or OUT + '.json') as f:
+            u = json.load(f).get('unit') or {}
+        if u.get('used') != 'U':
+            return PLAIN_USD
+        m = [1.0] * len(UNIT_FAMILIES)
+        for name, d in (u.get('multipliers') or {}).items():
+            m[UNIT_FAMILIES.index(name)] = float(d.get('used', 1.0))
+        return Unit(float(u['alpha']['used']), tuple(m), 'U')
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return PLAIN_USD
+
+
+def flagged_spans(path=None):
+    """(start, end) spans of the outside-use hours flagged in profile.json (`outside_use_hours`)."""
+    try:
+        with open(path or OUT + '.json') as f:
+            flags = (json.load(f).get('outside_use') or {}).get('flagged_hours_utc (excess 5h points)') or {}
+    except (OSError, ValueError, AttributeError):
+        return []
+    return [(h * 3600, (h + 1) * 3600) for h in sorted(outside_use_hours(flags))]
+
+
+def unit_lines(fit, scale, effort):
+    """The unit-fit section and the effort diagnostic of --burn."""
+    f2 = lambda v: '-' if v is None else '%.2f' % v
+    ci = lambda c: '-' if not c else '%.2f..%.2f' % tuple(c)
+    lines = ['', '== unit U (R1): 5h blocks of >= %g points over the last %d days of history: %d blocks, %.1f points, %d days' % (
+        UNIT_BLOCK_POINTS['5h'], UNIT_FIT_DAYS, fit.blocks, fit.points, fit.days)]
+    if fit.alpha is None:
+        lines.append(' not fitted: %s -> plain $ (alpha 1, every m 1)' % fit.reason)
+    else:
+        lines.append(' alpha (cache read vs the price table) %s  90%% CI %s' % (f2(fit.alpha), ci(fit.alpha_ci)))
+        lines.append(' multipliers vs %s, every family free (gate: CI beyond 1 +/- %g and LOO -%d %%): %s' % (
+            UNIT_FAMILIES[UNIT_REFERENCE], UNIT_GATE_CI, UNIT_GATE_LOO * 100, '  '.join(
+                '%s %s (%s) %s' % (name, f2(d['value']), ci(d['ci']), 'applied: %s' % f2(d['used']) if d['applied'] and fit.accepted else
+                                   'passes, U not accepted' if d['applied'] else 'stays 1') for name, d in fit.multipliers.items())))
+        lines.append(' LOO error (5h points, weight 1/y): U %s vs plain $ %s -> %s' % (f2(fit.loo_u), f2(fit.loo_usd),
+                     'accepted' if fit.accepted else 'NOT accepted (%s): plain $' % fit.reason))
+    if scale is not None:
+        lines.append(' rho (5h points per wk point over common segments) %s from %.1f / %.1f points' % (
+            f2(scale.rho), scale.rho_points[0], scale.rho_points[1]))
+        lines.append(' k_wk %s %% of the weekly limit per %s over the last %d days (%.1f wk points, %d segments, %d days%s)' % (
+            '%.4f' % scale.k_wk if scale.k_wk else '-', fit.unit.name, UNIT_KWK_DAYS, scale.wk_points, scale.segments, scale.days,
+            '' if scale.k_wk else '; under %g points: the daily run keeps the previous scale' % UNIT_KWK_MIN_POINTS))
+    lines.append('')
+    if effort is None:
+        lines.append('== effort diagnostic (not part of the unit): not evaluated, a group (high / medium-or-lower) has no %s' % fit.unit.name)
+    else:
+        lines.append('== effort diagnostic (not part of the unit): 5h points per %s at high effort over medium-or-lower %s  90%% CI %s'
+                     ' (%d blocks, high = %.0f %% of %s)' % (fit.unit.name, f2(effort['ratio']), ci(effort['ci']), effort['blocks'],
+                                                         effort['high_share'] * 100, fit.unit.name))
+    return lines
+
+
+def unit_report():
+    """--burn, the unit section: the fit of U, rho, k_wk and the effort diagnostic, computed now from the raw axes (read-only)."""
+    rows, buckets, known = read_history_rows(), unit_buckets(token_axis_paths()), read_known_outside()
+    if not rows or not buckets:
+        return
+    blocks, window = unit_blocks(rows, buckets, known)
+    fit = unit_fit(blocks, window)
+    scale = unit_scale(rows, buckets, fit.unit, [(w.start, w.end) for w in known] + flagged_spans())
+    print('\n'.join(unit_lines(fit, scale, effort_diagnostic(blocks, fit.unit))))
+
+
+DOW = 'Mon Tue Wed Thu Fri Sat Sun'.split()
+BURN_MAX_GAP = 5400             # a history interval longer than this (s) is not a pair of --burn
+BURN_BOOTSTRAPS = 300           # bootstrap draws (whole days) of the CI of a --burn group
+BURN_CELL_MIN_POINTS = 3.0      # --burn-table: a weekday x UTC-block cell with fewer limit points shows `·`
+BURN_CELL_MIN_USD = 40.0        # ... or with less cost than this ($, weighted by the price table)
+BURN_BLOCK_HOURS = 3            # the UTC hour block of --burn
+BURN_TABLE_BLOCK_HOURS = 2      # the UTC hour block (a row) of --burn-table
+BURN_TABLE_UNKNOWN_WIDTH = 120  # --burn-table: the width assumed when none is known (a pipe): narrower than one table, so it splits
+BURN_TABLE_CELL = 14            # width of a --burn-table cell: `x.xx (l.l\u2013h.h)`
+BURN_RANGE_Z = 1.645            # --burn-table: the 90 % range = index x (1 -/+ Z / sqrt(limit points))
+BURN_CI_MIN_DAYS, BURN_CI_MIN_DAYS_WEEKDAY = 4, 14       # days needed for a CI of a mode / hour block group, of a weekday group
+
+
+@dataclasses.dataclass
+class BurnData:
+    """The pairs of --burn: rows = (day, hour of day, candidate window id, limit, d%, cost), the days they cover, the history span,
+    skipped outside-use hours, the cost unit ('$' price table, 'U' the accepted unit of R1)."""
+    rows: list
+    days: list
+    first: int
+    last: int
+    flagged: int
+    unit: str = '$'
+
+
+@dataclasses.dataclass
+class BurnGroup:
+    """One group of a --burn table: cost ($), limit points, index (None = no cost), 90 % bootstrap CI (low, high) or None."""
+    cost: float
+    points: float
+    index: float | None
+    ci: tuple | None
+
+
+@dataclasses.dataclass
+class BurnLimit:
+    """--burn for one limit: total points / cost, %/$ rate and the groups: title -> {group key -> BurnGroup}."""
+    limit: str
+    points: float
+    cost: float
+    rate: float
+    groups: dict
+
+
+# --burn groups: (title, key of a row, label of a key)
+BURN_GROUPS = (('candidate window (the ids of hypothesis.json; idx vs the average, not vs the control)', lambda r: r[2], lambda k: k),
+               ('UTC hour block', lambda r: r[1] // BURN_BLOCK_HOURS * BURN_BLOCK_HOURS, lambda k: '%02d-%02d' % (k, k + BURN_BLOCK_HOURS)),
+               ('weekday', lambda r: (r[0] + 3) % 7, lambda k: DOW[k]),
+               ('day', lambda r: r[0], lambda k: '%s %s' % (datetime.date.fromtimestamp(k * 86400).isoformat(), DOW[(k + 3) % 7])))
+
+
+def burn_data():
+    """The pairs of --burn and --burn-table, read-only (burn_pairs; the profile's mode line is not read), in the unit the daily run
+    accepted (unit_from_profile: U, else plain $). -> BurnData, None without a usable interval."""
+    return burn_pairs(unit_from_profile())
+
+
+def outside_use_hours(flags):
+    """The epoch hours (epoch // 3600) of the profile's `flagged_hours_utc` keys ('YYYY-MM-DD HH', UTC, as analyze_account
+    writes them); a key in any other form is skipped."""
+    hours = set()
+    for key in flags:
+        try:
+            hours.add(calendar.timegm(time.strptime(str(key), '%Y-%m-%d %H')) // 3600)
+        except ValueError:
+            continue
+    return hours
+
+
+def burn_pairs(unit=None):
+    """The pairs of --burn and --burn-table, read-only, from the two raw axes (HISTORY + the token axes of token_axis_paths:
+    TOKENS and the imported TOKENS@<host>, as the unit fit; the hypotheses use the step-to-step segments instead, hyp_data): every interval
+    between consecutive samples of ONE weekly window (<= BURN_MAX_GAP) is spread over its hours by the cost spent in them; the
+    window column of a row is the registered window that holds its hour (hyp_window_of). The cost is plain $ (the price table),
+    or U of `unit` (R1) when it is given and not plain $. Hours flagged as outside use in profile.json and hours of the known
+    windows (read_known_outside) are skipped. Changes no state. -> BurnData, None without a usable interval."""
+    unit = unit or PLAIN_USD
+    B = collections.defaultdict(float)
+    for r in (r for path in token_axis_paths() for r in read_tokens(path)):     # the same axes as the unit fit (+ imports)
+        if unit == PLAIN_USD:
+            B[r[0] // TOK_BUCKET] += sum(x * y for x, y in zip(r[5], price_for(r[1]))) / 1e6
+        else:
+            f, read, other = token_parts(r[1], r[5])
+            B[r[0] // TOK_BUCKET] += unit.multipliers[f] * (unit.alpha * read + other)
+    H = [r for r in read_history_rows() if r.wk_reset is not None]
+    S = [(r.t, r.wk, r.five, r.wk_reset, r.stale) for r in H]
     flagged = set()
     try:                                                          # hours of outside use (another machine) are not my cost
-        o = (json.load(open(OUT + '.json')).get('outside_use') or {})
-        flagged = {int(k) for k in (o.get('flagged_hours_utc (excess 5h points)') or {}) if str(k).isdigit()}
+        with open(OUT + '.json') as f:
+            o = json.load(f).get('outside_use') or {}
+        flagged = outside_use_hours(o.get('flagged_hours_utc (excess 5h points)') or {})
     except Exception:
         pass
-    rows = []                                                     # (day, hour of day, mode, limit, d%, $)
-    for (t1, w1, f1, r1), (t2, w2, f2, r2) in zip(S, S[1:]):
-        if not 0 < t2 - t1 <= 5400 or w2 < w1 or r1 != r2:
+    flagged |= known_hours(read_known_outside())
+    rows = []                                                     # (day, hour of day, window id, limit, d%, $)
+    for i, ((t1, w1, f1, r1, s1), (t2, w2, f2, r2, s2)) in enumerate(zip(S, S[1:])):
+        if s1 or s2 or not 0 < t2 - t1 <= BURN_MAX_GAP or w2 < w1 or r1 != r2:      # a stale row (dip / pending drop): no pair across it
             continue
+        if not same_five_window(H[i], H[i + 1]):                 # a 5h rollover (or unknown 5h reset): no 5h step
+            f1 = f2 = None
         parts = {}
         for b in range(t1 // TOK_BUCKET, (t2 - 1) // TOK_BUCKET + 1):
             ov = min(t2, (b + 1) * TOK_BUCKET) - max(t1, b * TOK_BUCKET)
@@ -1283,55 +1841,798 @@ def burn_report():
         for lim, d in (('wk', w2 - w1), ('5h', (f2 - f1) if f1 is not None and f2 is not None and f2 >= f1 else None)):
             if d is not None:
                 for h, c in parts.items():
-                    rows.append((h // 24, h % 24, mode_of(h * 3600), lim, d / 100.0 * c / tot, c))
+                    rows.append((h // 24, h % 24, hyp_window_of(h // 24, h % 24), lim, d / 100.0 * c / tot, c))
     if not rows:
+        return None
+    return BurnData(rows, sorted({r[0] for r in rows}), S[0][0], S[-1][0], len(flagged), unit.name)
+
+
+def burn_header(data):
+    """The first line of --burn: the span of the history in UTC, the days and the skipped outside-use hours."""
+    utc = lambda t: datetime.datetime.fromtimestamp(t, datetime.timezone.utc).strftime('%m-%d %H:%M')
+    return 'history %s -> %s UTC, %d days; outside-use hours skipped: %d' % (utc(data.first), utc(data.last), len(data.days), data.flagged)
+
+
+def burn_index(points, cost, rate):
+    """The index of a group: its limit points per $ over the rate of all rows (1.00 = the average); cost > 0."""
+    return (points / cost) / rate
+
+
+def burn_ci(data, rows, key, group, rnd):
+    """90 % bootstrap CI (low, high) of the index of `group` (key(row) == group) over whole days; None when too few draws."""
+    vals = []
+    for _ in range(BURN_BOOTSTRAPS):
+        cnt = collections.Counter(rnd.choice(data.days) for _ in data.days)
+        ty = sum(r[4] * cnt[r[0]] for r in rows); tc = sum(r[5] * cnt[r[0]] for r in rows)
+        gy = sum(r[4] * cnt[r[0]] for r in rows if key(r) == group); gc = sum(r[5] * cnt[r[0]] for r in rows if key(r) == group)
+        if gc > 0 and tc > 0 and ty > 0:
+            vals.append((gy / gc) / (ty / tc))
+    vals.sort()
+    return (vals[int(.05 * len(vals))], vals[int(.95 * len(vals))]) if len(vals) > 20 else None
+
+
+def burn_limit(data, limit, rnd):
+    """The groups of --burn for one limit ('wk' / '5h') -> BurnLimit, None when the limit has no cost or no rise. `rnd` is
+    consumed in the order candidate window, hour block, weekday (groups in file order, keys sorted), so a shared Random gives the same CIs
+    to every caller that walks the limits in the same order."""
+    rows = [r for r in data.rows if r[3] == limit]
+    y0, c0 = sum(r[4] for r in rows), sum(r[5] for r in rows)
+    if c0 <= 0 or y0 <= 0:
+        return None
+    k0 = y0 / c0
+    groups = {}
+    for title, key, _ in BURN_GROUPS:
+        sums = collections.defaultdict(lambda: [0.0, 0.0])
+        for r in rows:
+            g = sums[key(r)]; g[0] += r[4]; g[1] += r[5]
+        found = {}
+        for gk in sorted(sums):
+            y, c = sums[gk]
+            with_ci = (title not in ('day', 'weekday') and len(data.days) >= BURN_CI_MIN_DAYS and c > 0
+                       or title == 'weekday' and len(data.days) >= BURN_CI_MIN_DAYS_WEEKDAY and c > 0)
+            found[gk] = BurnGroup(c, y, burn_index(y, c, k0) if c > 0 else None, burn_ci(data, rows, key, gk, rnd) if with_ci else None)
+        groups[title] = found
+    return BurnLimit(limit, y0, c0, k0, groups)
+
+
+def burn_report():
+    """--burn: does the burn rate (limit % per $) differ by candidate window / hour / weekday / day? Read-only, from the two raw axes
+    (burn_data). Index 1.00 = the average. The limit has whole-% resolution (1% of the week ~ $10), so a group needs a few
+    $100 before its index means anything; the CI is a bootstrap over whole days."""
+    data = burn_data()
+    if data is None:
         print('no usable intervals yet (need history samples of the same weekly window plus token buckets)')
         return
-    days = sorted({r[0] for r in rows})
-    DOW = 'Mon Tue Wed Thu Fri Sat Sun'.split()
-    dow = lambda d: DOW[(d + 3) % 7]
-    print('history %s -> %s UTC, %d days; outside-use hours skipped: %d' % (
-        datetime.datetime.fromtimestamp(S[0][0], datetime.timezone.utc).strftime('%m-%d %H:%M'),
-        datetime.datetime.fromtimestamp(S[-1][0], datetime.timezone.utc).strftime('%m-%d %H:%M'), len(days), len(flagged)))
-    if len(days) < 14:
-        print('NOTE: %d days - the fit of mode factors needs >= 14; read the groups below as a hint, not a result' % len(days))
-    groups = [('mode (eco / normal / peak, as in the profile)', lambda r: r[2], lambda k: ('eco', 'normal', 'peak')[k]),
-              ('UTC hour block', lambda r: r[1] // 3 * 3, lambda k: '%02d-%02d' % (k, k + 3)),
-              ('weekday', lambda r: (r[0] + 3) % 7, lambda k: DOW[k]),
-              ('day', lambda r: r[0], lambda k: '%s %s' % (datetime.date.fromtimestamp(k * 86400).isoformat(), dow(k)))]
+    print(burn_header(data))
+    if len(data.days) < 14:
+        print('NOTE: %d days - under 14; read the groups below as a hint, not a result' % len(data.days))
+    if data.unit != '$':
+        print('cost unit: %s (the unit the daily run accepted, profile.json `unit`; plain $ while it is not accepted)' % data.unit)
     rnd = random.Random(1)
+    cur = '$' if data.unit == '$' else data.unit + ' '
+    width = max(len('2026-11-05 Thu'), *(len(window_id) for window_id, _ in HYP_WINDOWS))   # the label column: a day, a window id
     for lim in ('wk', '5h'):
-        R = [r for r in rows if r[3] == lim]
-        y0, c0 = sum(r[4] for r in R), sum(r[5] for r in R)
-        if c0 <= 0 or y0 <= 0:
+        st = burn_limit(data, lim, rnd)
+        if st is None:
             continue
-        k0 = y0 / c0
-        print('\n== %s limit: %.1f points over $%.0f -> %.3f %%/$ (1%% ~ $%.0f)' % (lim, y0, c0, k0, 1 / k0))
-        for title, key, name in groups:
+        print('\n== %s limit: %.1f points over %s%.0f -> %.3f %%/%s (1%% ~ %s%.0f)' % (lim, st.points, cur, st.cost, st.rate, data.unit, cur, 1 / st.rate))
+        for title, _, name in BURN_GROUPS:
             print(' ' + title)
-            G = collections.defaultdict(lambda: [0.0, 0.0])
-            for r in R:
-                g = G[key(r)]; g[0] += r[4]; g[1] += r[5]
-            for gk in sorted(G):
-                y, c = G[gk]
-                idx = (y / c) / k0 if c > 0 else None
-                ci = ''
-                if title not in ('day', 'weekday') and len(days) >= 4 and c > 0 or title == 'weekday' and len(days) >= 14 and c > 0:
-                    vals = []
-                    for _ in range(300):
-                        cnt = collections.Counter(rnd.choice(days) for _ in days)
-                        ty = sum(r[4] * cnt[r[0]] for r in R); tc = sum(r[5] * cnt[r[0]] for r in R)
-                        gy = sum(r[4] * cnt[r[0]] for r in R if key(r) == gk); gc = sum(r[5] * cnt[r[0]] for r in R if key(r) == gk)
-                        if gc > 0 and tc > 0 and ty > 0:
-                            vals.append((gy / gc) / (ty / tc))
-                    vals.sort()
-                    if len(vals) > 20:
-                        ci = '  90%% CI %.2f..%.2f' % (vals[int(.05 * len(vals))], vals[int(.95 * len(vals))])
-                print('  %-14s $%6.0f  %5.1f pts  idx %s%s' % (name(gk), c, y, '%.2f' % idx if idx is not None else '-', ci))
+            for gk, g in st.groups[title].items():
+                ci = '  90%% CI %.2f..%.2f' % g.ci if g.ci else ''
+                print('  %-*s %s%6.0f  %5.1f pts  idx %s%s' % (width, name(gk), cur.strip(), g.cost, g.points, '%.2f' % g.index if g.index is not None else '-', ci))
+    got = hypothesis_now()
+    if got is not None:                                           # the candidate windows against the control, as hypothesis.json
+        print('\n== candidate windows against the control (the gate of hypothesis.json, Revision R1; %s)' % hyp_header(got[1]))
+        print('\n'.join(hypothesis_lines(got[0])))
+
+
+BURN_TABLE_DOT = '\u00b7'      # a half-cell with too little data
+
+
+def local_offset_text(gmtoff):
+    """The local zone's offset from UTC as the table names it: `UTC+3`, `UTC-4`, `UTC+5:30`, `UTC+0`."""
+    sign, minutes = ('+' if gmtoff >= 0 else '-'), abs(gmtoff) // 60
+    return 'UTC%s%d%s' % (sign, minutes // 60, ':%02d' % (minutes % 60) if minutes % 60 else '')
+
+
+def burn_range(index, points):
+    """The approximate 90 % interval (low, high) of a group's index from the Poisson count of its limit points only:
+    index x (1 -/+ BURN_RANGE_Z / sqrt(points)), the low end not below 0; the one method of the whole table, margins included.
+    Within a stretch of similar use it is conservative (about 2x the measured per-point noise of the limit), but it is blind to
+    the day-to-day variation of the mix, which it does not model."""
+    spread = BURN_RANGE_Z / math.sqrt(points)
+    return max(0.0, index * (1 - spread)), index * (1 + spread)
+
+
+def burn_cell_text(points, cost, total_points, total_cost):
+    """One half-cell (one limit) of the table: `x.xx (lo-hi)` (en dash), the index two decimals, the range one decimal; the dot alone
+    when the group has < BURN_CELL_MIN_POINTS limit points or < BURN_CELL_MIN_USD of cost (or the limit has no rise at all).
+    Fits BURN_TABLE_CELL characters: an index above 9.99 is `>9.99` without a range, a bound of 10 or more is `10+`."""
+    if total_points <= 0 or total_cost <= 0 or points < BURN_CELL_MIN_POINTS or cost < BURN_CELL_MIN_USD:
+        return BURN_TABLE_DOT
+    index = burn_index(points, cost, total_points / total_cost)
+    if round(index, 2) > 9.99:
+        return '>9.99'
+    bound = lambda v: '10+' if round(v, 1) >= 10 else '%.1f' % v
+    low, high = burn_range(index, points)
+    return '%4.2f (%s\u2013%s)' % (index, bound(low), bound(high))
+
+
+def burn_table_cells(data, limit, gmtoff=0):
+    """For one limit: the text (burn_cell_text) of every weekday x block cell, of every row (block, all weekdays), column
+    (weekday, all blocks) and of the whole span -> {(weekday or None, block start hour or None): text}. Weekday and block are
+    in the LOCAL time of `gmtoff` seconds (a part of an hour is floored: UTC+5:30 counts as UTC+5)."""
+    rows = [r for r in data.rows if r[3] == limit]
+    y0, c0 = sum(r[4] for r in rows), sum(r[5] for r in rows)
+    sums = collections.defaultdict(lambda: [0.0, 0.0])
+    for r in rows:
+        local_hour = r[0] * 24 + r[1] + gmtoff // 3600                           # hours since the epoch, local clock
+        weekday, block = (local_hour // 24 + 3) % 7, local_hour % 24 // BURN_TABLE_BLOCK_HOURS * BURN_TABLE_BLOCK_HOURS
+        for key in ((weekday, block), (weekday, None), (None, block), (None, None)):
+            sums[key][0] += r[4]; sums[key][1] += r[5]
+    return {key: burn_cell_text(y, c, y0, c0) for key, (y, c) in sums.items()}
+
+
+def burn_table_width(argv):
+    """The width the table may take: `--width N`, else $COLUMNS, else the terminal of stdout, else BURN_TABLE_UNKNOWN_WIDTH
+    (a pipe has no width: the split layout is the safe one)."""
+    if '--width' in argv:
+        try:
+            return int(argv[argv.index('--width') + 1])
+        except (IndexError, ValueError):
+            raise SystemExit('--width needs a number of columns')
+    try:
+        return int(os.environ['COLUMNS'])
+    except (KeyError, ValueError):
+        pass
+    return shutil.get_terminal_size((BURN_TABLE_UNKNOWN_WIDTH, 24)).columns if sys.stdout.isatty() else BURN_TABLE_UNKNOWN_WIDTH
+
+
+def burn_table_lines(data, gmtoff, width=None):
+    """The lines of the table, drawn with box borders: the 2-hour block rows (local time) x the weekday columns (local days), every row two lines
+    high (the weekly-limit cell, then the 5h-limit cell), a rule between all rows, a double rule above the `all` row; the `all`
+    column and row come last. When one table is wider than `width`, it is split into two stacked tables (Mon-Thu, then Fri-Sun
+    and `all`), each with its own hour labels; `width` None = never split."""
+    wk, five = burn_table_cells(data, 'wk', gmtoff), burn_table_cells(data, '5h', gmtoff)
+    names = list(DOW) + ['all']
+    columns = list(range(8))                                                     # Mon..Sun, all (the key weekday: 0..6, 7 = None)
+    full_width = (5 + 3) + (len(columns)) * (BURN_TABLE_CELL + 3) + 1
+    parts = [columns] if width is None or full_width <= width else [columns[:4], columns[4:]]
+    lines = []
+    for part in parts:
+        if lines:
+            lines.append('')
+        lines += burn_table_part(data, gmtoff, wk, five, [(names[i], i if i < 7 else None) for i in part])
+    return lines
+
+
+def burn_table_part(data, gmtoff, wk, five, columns):
+    """One boxed table of burn_table_lines for the given (header, weekday or None) columns."""
+    widths = [5] + [BURN_TABLE_CELL] * len(columns)
+    border = lambda left, middle, right, bar='\u2500': left + middle.join(bar * (w + 2) for w in widths) + right
+    row = lambda cells: '\u2502' + '\u2502'.join(' %-*s ' % (w, c) for w, c in zip(widths, cells)) + '\u2502'
+    lines = [border('\u250c', '\u252c', '\u2510'), row(['local'] + [name for name, _ in columns])]
+    for block in list(range(0, 24, BURN_TABLE_BLOCK_HOURS)) + [None]:
+        lines.append(border('\u255e', '\u256a', '\u2561', '\u2550') if block is None else border('\u251c', '\u253c', '\u2524'))
+        if block is None:
+            label = 'all'
+        else:
+            label = '%02d-%02d' % (block, (block + BURN_TABLE_BLOCK_HOURS) % 24)
+        keys = [(weekday, block) for _, weekday in columns]
+        lines.append(row([label] + [wk.get(k, BURN_TABLE_DOT) for k in keys]))
+        lines.append(row([''] + [five.get(k, BURN_TABLE_DOT) for k in keys]))
+    lines.append(border('\u2514', '\u2534', '\u2518'))
+    return lines
+
+
+def burn_table(gmtoff=None, width=None):
+    """--burn-table: ONE table of the limit burn speed, weekday columns x 2-hour LOCAL-time block rows (weekdays local too), every cell two lines (the weekly
+    limit, then the 5h limit) `index (range)`, with an `all` row and column (read-only; same pairs and index as --burn,
+    burn_data / burn_index; the range is burn_range, not the bootstrap). `gmtoff` = the local offset in seconds (default: now)."""
+    gmtoff = time.localtime().tm_gmtoff if gmtoff is None else gmtoff
+    data = burn_data()
+    if data is None:
+        print('no usable intervals yet (need history samples of the same weekly window plus token buckets)')
+        return
+    in_u = data.unit != '$'
+    print('burn index by local weekday and 2-hour local block; local = %s%s' % (local_offset_text(gmtoff), '; unit U' if in_u else ''))
+    print('\n'.join(burn_table_lines(data, gmtoff, width)))
+    iso = lambda t: datetime.datetime.fromtimestamp(t, datetime.timezone(datetime.timedelta(seconds=gmtoff))).strftime('%Y-%m-%d')
+    total = {lim: (sum(r[4] for r in data.rows if r[3] == lim), sum(r[5] for r in data.rows if r[3] == lim)) for lim in ('wk', '5h')}
+    print('\nCell: line 1 = weekly limit, line 2 = 5-hour limit, each `index (range)`; idx 1.00 = the average burn per %s.' % (
+        'U (the accepted unit of profile.json)' if in_u else 'weighted $'))
+    print('%s = too little data (< %g limit points or < %s%g in the group, per limit).' % (BURN_TABLE_DOT, BURN_CELL_MIN_POINTS, 'U ' if in_u else '$', BURN_CELL_MIN_USD))
+    print('range = an approximate 90 %% interval from the count of limit points only (index x (1 +/- %g / sqrt(points)));' % BURN_RANGE_Z)
+    print('within a stretch of similar use it is conservative (about 2x the measured per-point noise), but it ignores day-to-day')
+    print('variation of the mix, which can be larger; neighbouring cells overlap: read `all` first.')
+    print('span %s .. %s local, %d days, wk %.1f pts, 5h %.1f pts, %s%.0f' % (
+        iso(data.first), iso(data.last), len(data.days), total['wk'][0], total['5h'][0], 'U ' if in_u else '$', total['wk'][1] or total['5h'][1]))
+    print('Single cells hold few points (about 5 each) and are noisy.')
+
+
+# ---- hypotheses: is a time-of-day window measurably faster / slower than the weekday control? (docs/analysis-model-a2.md,
+# Revision R1 slice 5: the index on the 5h limit in the accepted unit, the R1 gate, promotion into the profile; slice 6: the
+# weekend null, the hysteresis of the daily runs, the profile renormalisation) ----
+HYPOTHESIS = os.path.join(ANTH_DIR, 'hypothesis.json')   # per account, rewritten by the daily run (atomic), runtime data (git-ignored)
+HYP_VERSION = 2                 # v2 = R1: 5h, the unit, the R1 gate; read back only for the hysteresis state, any other version is ignored
+HYP_LIMIT = '5h'                # the index and the gate (R1: 5h is the primary measurement, 6x the resolution of wk)
+HYP_ALONGSIDE = 'wk'            # computed alongside: shown, must not contradict the 5h direction, not a gate item
+HYP_REGISTERED = '2026-11-27'   # the day the seed candidates and the gate below were accepted
+HYP_MIN_DAYS = 10               # gate (R1): days with data in EACH compared group
+HYP_MIN_WEEKENDS = 3            # ... weekends with data in the window (only for a window that holds weekend days)
+HYP_MAX_HALF_WIDTH = 0.10       # ... the half-width of the 90 % day-block CI at most this
+HYP_BAND = 0.15                 # ... and the CI entirely outside 1 +/- this (inside it entirely = flat)
+HYP_PLACEMENTS = 500            # ... permutation placements (weekday windows: block placement; the weekend: whole-day relabelling)
+HYP_PERM_P_MAX = 0.05           # ... two-sided permutation p that passes
+HYP_BOOTSTRAPS = 1000           # day-block bootstrap draws of the CI
+HYP_MODE_ECO, HYP_MODE_PEAK = 1 - HYP_BAND, 1 + HYP_BAND   # measured index below / above: eco / peak
+HYP_WEEKDAYS = (0, 1, 2, 3, 4)  # Mon = 0 (UTC)
+HYP_QUANTITY_ITEMS = ('days_inside', 'days_control', 'weekends')    # data to collect; the rest are tests
+HYP_DEMOTE_AFTER = 3            # a promoted window is demoted after this many daily runs in a row whose gate fails (or at once
+                                # when its index is inside 1 +/- HYP_BAND); a passing run resets the count (owner, 2026-11-27)
+HYP_NOT_PROMOTED = {'promoted_since': None, 'mode': None, 'fail_streak': 0}   # the hysteresis state of a window not promoted
+
+
+@dataclasses.dataclass(frozen=True)
+class HypWindow:
+    """A set of UTC hours: the weekdays (0 = Mon .. 6 = Sun) x the [start, end) hour ranges."""
+    days: tuple
+    hours: tuple
+
+
+@dataclasses.dataclass(frozen=True)
+class HypSpec:
+    """A registered candidate. `published_label` is what the provider calls the window (a name to test, never a result);
+    `expect` follows from it (peak -> fast, eco -> slow). A changed window is a NEW id (its counters restart)."""
+    id: str
+    published_label: str
+    expect: str
+    window: HypWindow
+    registered: str
+
+
+@dataclasses.dataclass
+class HypData:
+    """The input of the hypothesis evaluation: per limit (HYP_LIMIT, HYP_ALONGSIDE) {(epoch day, UTC hour): [limit points,
+    cost]} from the step-to-step segments (hyp_segment_cells), and the unit the cost is in."""
+    cells: dict
+    unit: Unit
+
+
+@dataclasses.dataclass(frozen=True)
+class Promotion:
+    """A promoted window: the candidate id, its UTC window, the measured 5h index and the mode its sign names."""
+    id: str
+    window: HypWindow
+    index: float
+    mode: str
+
+
+HYP_CONTROL = ('wkday-normal', HypWindow(HYP_WEEKDAYS, ((8, 13), (19, 24))))     # the weekday hours the published schedule calls normal
+HYP_SEEDS = (HypSpec('pub-wkday-13-19', 'peak', 'fast', HypWindow(HYP_WEEKDAYS, ((13, 19),)), HYP_REGISTERED),
+             HypSpec('pub-weekend', 'eco', 'slow', HypWindow((5, 6), ((0, 24),)), HYP_REGISTERED),
+             HypSpec('pub-wkday-00-08', 'eco', 'slow', HypWindow(HYP_WEEKDAYS, ((0, 8),)), HYP_REGISTERED))
+HYP_WINDOWS = tuple((spec.id, spec.window) for spec in HYP_SEEDS) + (HYP_CONTROL,)   # the registered windows, the control last
+HYP_NO_WINDOW = '-'             # an hour no registered window holds (the seeds and the control cover the whole week)
+
+
+def hyp_window_of(day, hour):
+    """The id of the first registered window (HYP_WINDOWS: a seed candidate, then the control) that holds the (epoch day, UTC
+    hour); HYP_NO_WINDOW when none does. The key of the --burn window group and of the `*_by_window` sums of profile.json."""
+    return next((window_id for window_id, window in HYP_WINDOWS if hyp_inside(window, day, hour)), HYP_NO_WINDOW)
+
+
+def hyp_gate():
+    """The gate constants as stored in hypothesis.json."""
+    return {'limit': HYP_LIMIT, 'days_each_group': HYP_MIN_DAYS, 'weekends': HYP_MIN_WEEKENDS, 'ci_level': 0.9,
+            'ci_half_width_max': HYP_MAX_HALF_WIDTH, 'ci_band': HYP_BAND,
+            'halves': 'both halves beyond the band, on the side of the CI', 'perm_placements': HYP_PLACEMENTS,
+            'perm_p_max': HYP_PERM_P_MAX,
+            'perm_null': {'weekday window': 'the window block placed at random within the window + control hours of each day; '
+                                            'statistic = the block against the rest of those hours',
+                          'weekend window': 'whole-day relabelling: the window / control day labels reassigned at random among '
+                                            'the days in the data, the number of window days kept; statistic = window days against '
+                                            'control days on the hours of the day both groups hold (the control hours)'},
+            'bootstraps': HYP_BOOTSTRAPS,
+            'wk': 'computed alongside: shown; a wk CI entirely on the other side of 1 holds the promotion (candidate); not a gate item',
+            'promotion': 'every gate item passes and wk does not contradict',
+            'demotion': 'at once when the index is inside 1 +/- the band (or unknown), or when the gate fails on %d daily runs in a '
+                        'row (counted once per UTC day); a passing run resets the count' % HYP_DEMOTE_AFTER,
+            'demote_after_runs': HYP_DEMOTE_AFTER}
+
+
+def hyp_segment_cells(rows, buckets, unit, limit, excluded=()):
+    """{(epoch day, UTC hour): [limit points, cost]} of one limit from its step-to-step segments (limit_segments: a stale row,
+    a gap, a reset, a cap or an `excluded` (start, end) span drops a segment; the segments end at the end of the token axis):
+    the points of a segment are spread over the hours it spans in proportion to the cost of its 5-min buckets, the cost in
+    the unit `unit` (unit_of: U, or plain $ for PLAIN_USD). A segment without cost is dropped."""
+    until = (max(buckets) + 1) * TOK_BUCKET if buckets else None
+    cost = {b: unit_of(v, unit) for b, v in buckets.items()}
+    cells = collections.defaultdict(lambda: [0.0, 0.0])
+    for chain in limit_segments(rows, limit, excluded, until):
+        for seg in chain:
+            parts = {}
+            for b in range(seg.start // TOK_BUCKET, (seg.end - 1) // TOK_BUCKET + 1):
+                overlap = min(seg.end, (b + 1) * TOK_BUCKET) - max(seg.start, b * TOK_BUCKET)
+                if overlap > 0 and cost.get(b):
+                    hour = b * TOK_BUCKET // 3600
+                    parts[hour] = parts.get(hour, 0.0) + cost[b] * overlap / TOK_BUCKET
+            total = sum(parts.values())
+            if total <= 0:
+                continue
+            for hour, c in parts.items():
+                cell = cells[(hour // 24, hour % 24)]
+                cell[0] += seg.points * c / total; cell[1] += c
+    return cells
+
+
+def hyp_data(rows, buckets, unit, excluded=()):
+    """HypData of the history rows (read_history_rows) and the unit buckets (unit_buckets) in `unit` (the accepted U, else
+    PLAIN_USD), the `excluded` (start, end) spans of outside use left out."""
+    return HypData({limit: hyp_segment_cells(rows, buckets, unit, limit, excluded) for limit in (HYP_LIMIT, HYP_ALONGSIDE)}, unit)
+
+
+def hyp_inside(window, day, hour):
+    """Is the (epoch day, UTC hour) inside the window?"""
+    return (day + 3) % 7 in window.days and any(a <= hour < b for a, b in window.hours)
+
+
+def hyp_by_day(cells, window):
+    """{day: [points, cost]} of the cells inside the window."""
+    out = collections.defaultdict(lambda: [0.0, 0.0])
+    for (day, hour), (points, cost) in cells.items():
+        if hyp_inside(window, day, hour):
+            out[day][0] += points; out[day][1] += cost
+    return out
+
+
+def hyp_days(cells):
+    """The sorted days of the cells that have cost (the units of the day-block bootstrap)."""
+    return sorted({day for (day, _), (_, cost) in cells.items() if cost > 0})
+
+
+def hyp_stats(by_day):
+    """The size of a compared group: {cost, points, days, weekends} (days = days with cost; a weekend = a calendar week with a
+    Sat/Sun that has cost)."""
+    paid = {day: (points, cost) for day, (points, cost) in by_day.items() if cost > 0}
+    return {'cost': round(sum(c for _, c in paid.values()), 1), 'points': round(sum(p for p, _ in paid.values()), 1), 'days': len(paid),
+            'weekends': len({(day + 3) // 7 for day in paid if (day + 3) % 7 >= 5})}
+
+
+def hyp_index(inside, control, weight):
+    """The burn index of the inside group against the control group (limit points per cost over points per cost), over the days
+    counted `weight` times each (a Counter); None when a group has no cost or the control no rise."""
+    iy = ic = oy = oc = 0.0
+    for day, times in weight.items():
+        y, c = inside.get(day, (0.0, 0.0))
+        iy += y * times; ic += c * times
+        y, c = control.get(day, (0.0, 0.0))
+        oy += y * times; oc += c * times
+    return (iy / ic) / (oy / oc) if ic > 0 and oc > 0 and oy > 0 else None
+
+
+def hyp_ci(inside, control, days, rnd):
+    """90 % bootstrap CI (low, high) of hyp_index over whole days (as burn_ci); None when too few draws."""
+    vals = []
+    for _ in range(HYP_BOOTSTRAPS):
+        index = hyp_index(inside, control, collections.Counter(rnd.choice(days) for _ in days)) if days else None
+        if index is not None:
+            vals.append(index)
+    vals.sort()
+    return (vals[int(.05 * len(vals))], vals[int(.95 * len(vals))]) if len(vals) > 20 else None
+
+
+def hyp_halves(inside, control, days):
+    """The index of the first and of the second half of the days (two numbers, None where a half has no data)."""
+    mid = len(days) // 2
+    return [hyp_index(inside, control, collections.Counter(half)) for half in (days[:mid], days[mid:])]
+
+
+def hyp_side(index):
+    """+1 beyond the band above, -1 beyond the band below, 0 inside it or unknown."""
+    return 0 if index is None else (index > HYP_MODE_PEAK) - (index < HYP_MODE_ECO)
+
+
+def hyp_ci_side(ci):
+    """+1 when the whole CI lies above the band, -1 when it lies below, 0 when it touches the band or is unknown."""
+    return 0 if ci is None else (ci[0] > HYP_MODE_PEAK) - (ci[1] < HYP_MODE_ECO)
+
+
+def hyp_half_width(ci):
+    """Half the width of a CI, None without one."""
+    return None if ci is None else (ci[1] - ci[0]) / 2
+
+
+def hyp_perm(cells, window, rnd):
+    """The permutation test of the window against the control: hyp_perm_block for a window on the control's days (the weekday
+    windows), hyp_perm_days for a window with days the control does not hold (the weekend). {evaluated, p, n, null, ...}."""
+    if all(day in HYP_CONTROL[1].days for day in window.days):
+        return hyp_perm_block(cells, window, rnd)
+    return hyp_perm_days(cells, window, rnd)
+
+
+def hyp_perm_p(observed, ratios):
+    """Two-sided permutation p of an observed ratio among the ratios of the placements (None = a placement with no ratio), in
+    log index: (1 + placements at least as far from 1) / (1 + placements)."""
+    spread = lambda r: abs(math.log(max(r, 1e-9)))
+    stats = [spread(r) for r in ratios if r is not None]
+    extreme = sum(1 for x in stats if x >= spread(observed))
+    return round((1 + extreme) / (1 + len(stats)), 4), len(stats)
+
+
+def hyp_perm_block(cells, window, rnd):
+    """Day-block permutation of a weekday window against the control. The hours of a day that the index compares are the
+    window's and the control's (HYP_CONTROL), in hour order; on every weekday of the window a block of the window's length is
+    placed at a random start among them (circular, an independent draw per day), HYP_PLACEMENTS times; the statistic is the
+    block's points per cost over those of the rest of these hours, so the observed value is the index itself (on these days).
+    {evaluated, p (two-sided, in log index), n, null: 'block'}."""
+    in_window = lambda hour: any(a <= hour < b for a, b in window.hours)
+    hours = [h for h in range(24) if in_window(h) or any(a <= h < b for a, b in HYP_CONTROL[1].hours)]
+    length = sum(1 for h in hours if in_window(h))
+    per_day = {}
+    for (day, hour), (points, cost) in cells.items():
+        if (day + 3) % 7 in window.days and hour in hours:
+            ys, cs = per_day.setdefault(day, ([0.0] * len(hours), [0.0] * len(hours)))
+            ys[hours.index(hour)] += points; cs[hours.index(hour)] += cost
+    ty, tc = sum(sum(ys) for ys, _ in per_day.values()), sum(sum(cs) for _, cs in per_day.values())
+    ratio = lambda iy, ic: (iy / ic) / ((ty - iy) / (tc - ic)) if ic > 1e-9 and tc - ic > 1e-9 and ty - iy > 1e-9 else None
+    positions = [i for i, h in enumerate(hours) if in_window(h)]
+    observed = ratio(sum(ys[i] for ys, _ in per_day.values() for i in positions), sum(cs[i] for _, cs in per_day.values() for i in positions))
+    if observed is None:
+        return {'evaluated': False, 'reason': 'no cost inside the window or in the control'}
+    ratios = []
+    for _ in range(HYP_PLACEMENTS):
+        iy = ic = 0.0
+        for ys, cs in per_day.values():
+            start = rnd.randrange(len(hours))
+            for k in range(length):
+                iy += ys[(start + k) % len(hours)]; ic += cs[(start + k) % len(hours)]
+        ratios.append(ratio(iy, ic))
+    p, n = hyp_perm_p(observed, ratios)
+    return {'evaluated': True, 'p': p, 'n': n, 'null': 'block'}
+
+
+def hyp_hour_ranges(hours):
+    """Sorted hours of the day as [start, end) ranges: [8, 9, 10, 19] -> [[8, 11], [19, 20]]."""
+    ranges = []
+    for h in sorted(hours):
+        if ranges and ranges[-1][1] == h:
+            ranges[-1][1] = h + 1
+        else:
+            ranges.append([h, h + 1])
+    return ranges
+
+
+def hyp_perm_days(cells, window, rnd):
+    """Whole-day relabelling of a window whose days the control does not hold (the weekend; owner decision 2026-11-27). The
+    days in the data are the days of the window and of the control with cost on the SHARED hours = the hours of the day that
+    both the window and the control hold (the weekend window 00-24 against the control 08-13 + 19-24 UTC: the control's hours).
+    HYP_PLACEMENTS times the window labels are given to a random set of these days of the same size as the real one; the
+    statistic is the points per cost of the days labelled window over those of the rest, both on the shared hours only, so a
+    relabelled day brings the same hours into either group and the null tests the day label, not the mix of hours (on its
+    other hours a weekday holds the other candidate windows). The observed statistic is that ratio on the real labels (the
+    window's index restricted to the shared hours, `observed`). {evaluated, p (two-sided, in log index), n, null: 'days',
+    hours ([start, end) ranges of the shared hours), observed}."""
+    control = HYP_CONTROL[1]
+    shared = [h for h in range(24) if any(a <= h < b for a, b in window.hours) and any(a <= h < b for a, b in control.hours)]
+    per_day = collections.defaultdict(lambda: [0.0, 0.0])
+    for (day, hour), (points, cost) in cells.items():
+        weekday = (day + 3) % 7
+        if hour in shared and (weekday in window.days or weekday in control.days):
+            per_day[day][0] += points; per_day[day][1] += cost
+    days = sorted(day for day, (_, cost) in per_day.items() if cost > 0)
+    labelled = [day for day in days if (day + 3) % 7 in window.days]
+    if not shared or not labelled or len(labelled) == len(days):
+        return {'evaluated': False, 'reason': 'no %s day with cost on the hours the window shares with the control' % (
+            'window' if not labelled else 'control')}
+    ty, tc = sum(per_day[d][0] for d in days), sum(per_day[d][1] for d in days)
+
+    def ratio(group):
+        iy, ic = sum(per_day[d][0] for d in group), sum(per_day[d][1] for d in group)
+        return (iy / ic) / ((ty - iy) / (tc - ic)) if ic > 1e-9 and tc - ic > 1e-9 and ty - iy > 1e-9 else None
+
+    observed = ratio(labelled)
+    if observed is None:
+        return {'evaluated': False, 'reason': 'no rise of the limit on the control days of the shared hours'}
+    p, n = hyp_perm_p(observed, [ratio(rnd.sample(days, len(labelled))) for _ in range(HYP_PLACEMENTS)])
+    return {'evaluated': True, 'p': p, 'n': n, 'null': 'days', 'hours': hyp_hour_ranges(shared), 'observed': hyp_round(observed)}
+
+
+def hyp_counters(spec, inside, control, index, ci, halves, perm):
+    """have / need (`max` for an upper bound) and `ok` of every gate item of R1: the data to collect (HYP_QUANTITY_ITEMS) and
+    the tests (1 = passed). The CI counts as outside the band only when the index lies on the same side."""
+    side = hyp_ci_side(ci)
+    side = side if side and hyp_side(index) == side else 0
+    weekend = any(day >= 5 for day in spec.window.days)
+    need = lambda have, want: {'have': have, 'need': want, 'ok': have >= want}
+    half_width = hyp_half_width(ci)
+    return {'days_inside': need(inside['days'], HYP_MIN_DAYS), 'days_control': need(control['days'], HYP_MIN_DAYS),
+            'weekends': need(inside['weekends'], HYP_MIN_WEEKENDS if weekend else 0),
+            'ci_half_width': {'have': hyp_round(half_width), 'max': HYP_MAX_HALF_WIDTH,
+                              'ok': half_width is not None and half_width <= HYP_MAX_HALF_WIDTH},
+            'ci_outside_band': need(int(side != 0), 1),
+            'halves_stable': need(int(side != 0 and all(hyp_side(h) == side for h in halves)), 1),
+            'perm_pass': need(int(perm['evaluated'] and perm['p'] <= HYP_PERM_P_MAX), 1)}
+
+
+def hyp_wk_contradicts(index, wk_ci):
+    """Does the weekly limit contradict the 5h direction? Only when its whole CI lies on the other side of 1 (a weekly point
+    estimate on the other side is within its noise: wk resolves 6x coarser); None when either is unknown."""
+    if index is None or wk_ci is None or index == 1:
+        return None
+    return wk_ci[1] < 1 if index > 1 else wk_ci[0] > 1
+
+
+def hyp_verdict(counters, ci, perm, wk_contradicts):
+    """collecting (data or a test still missing) | flat (enough days, the CI lies inside the band: closed) | not_separable
+    (enough days, a CI as narrow as the gate asks still straddles a band edge) | candidate (every item that can be evaluated
+    passed, but the promotion is held: the permutation could not be evaluated, or the weekly limit contradicts) | promoted
+    (every gate item passed, wk does not contradict). This run's own verdict (the gate); hyp_hysteresis turns it into the
+    effective one of the daily runs."""
+    if ci is None or any(not counters[k]['ok'] for k in HYP_QUANTITY_ITEMS):
+        return 'collecting'
+    if HYP_MODE_ECO <= ci[0] and ci[1] <= HYP_MODE_PEAK:
+        return 'flat'
+    if not counters['ci_outside_band']['ok']:
+        return 'not_separable' if counters['ci_half_width']['ok'] else 'collecting'
+    if not all(c['ok'] for k, c in counters.items() if k != 'perm_pass'):
+        return 'collecting'
+    if not perm['evaluated'] or wk_contradicts:
+        return 'candidate'
+    return 'promoted' if counters['perm_pass']['ok'] else 'collecting'
+
+
+def hyp_mode(index):
+    """The name from the measured sign only: eco (slow burn) below the band, peak (fast) above it, else None."""
+    return None if index is None else 'eco' if index < HYP_MODE_ECO else 'peak' if index > HYP_MODE_PEAK else None
+
+
+def hyp_round(value, digits=3):
+    return None if value is None else round(value, digits)
+
+
+def hyp_ci_json(ci):
+    return [round(x, 3) for x in ci] if ci else None
+
+
+def hyp_evaluate(data, spec):
+    """One candidate against the control on the 5h cells of `data` (HypData), wk alongside -> the dict of hypothesis.json."""
+    five, wk = data.cells[HYP_LIMIT], data.cells[HYP_ALONGSIDE]
+    days, wk_days = hyp_days(five), hyp_days(wk)
+    rnd = random.Random(1)
+    inside, control = hyp_by_day(five, spec.window), hyp_by_day(five, HYP_CONTROL[1])
+    index, ci = hyp_index(inside, control, collections.Counter(days)), hyp_ci(inside, control, days, rnd)
+    halves = hyp_halves(inside, control, days)
+    perm = hyp_perm(five, spec.window, rnd)
+    w_in, w_out = hyp_by_day(wk, spec.window), hyp_by_day(wk, HYP_CONTROL[1])
+    w_index, w_ci = hyp_index(w_in, w_out, collections.Counter(wk_days)), hyp_ci(w_in, w_out, wk_days, rnd)
+    contradicts = hyp_wk_contradicts(index, w_ci)
+    counters = hyp_counters(spec, hyp_stats(inside), hyp_stats(control), index, ci, halves, perm)
+    mode = hyp_mode(index)
+    return {'id': spec.id, 'registered': spec.registered, 'published_label': spec.published_label, 'expect': spec.expect,
+            'window': {'days': list(spec.window.days), 'hours': [list(r) for r in spec.window.hours]},
+            'control': {'id': HYP_CONTROL[0], 'days': list(HYP_CONTROL[1].days), 'hours': [list(r) for r in HYP_CONTROL[1].hours]},
+            'inside': hyp_stats(inside), 'outside': hyp_stats(control),
+            'index': {'value': hyp_round(index), 'ci': hyp_ci_json(ci), 'half_width': hyp_round(hyp_half_width(ci))},
+            'halves': [hyp_round(h) for h in halves], 'perm': perm,
+            'wk': {'index': hyp_round(w_index), 'ci': hyp_ci_json(w_ci), 'inside': hyp_stats(w_in), 'outside': hyp_stats(w_out),
+                   'contradicts': contradicts},
+            'counters': counters, 'verdict': hyp_verdict(counters, ci, perm, contradicts), 'mode': mode,
+            'contradicts_label': mode is not None and (mode == 'eco') != (spec.expect == 'slow')}
+
+
+def hyp_unit_json(unit):
+    """The cost basis of the indices as hypothesis.json records it."""
+    return {'name': unit.name, 'basis': 'U, the unit the daily fit accepted' if unit.name == 'U' else 'plain $ (U not accepted)',
+            'alpha': round(unit.alpha, 4), 'multipliers': {f: round(m, 4) for f, m in zip(UNIT_FAMILIES, unit.multipliers)}}
+
+
+def hypothesis_state(data, now):
+    """The gate's view of hypothesis.json (v2): the gate constants, the unit and every seed candidate evaluated on `data`
+    (HypData; None = no data yet, plain $), recomputed from the raw axes; reads no file. The daily state adds the hysteresis
+    (hyp_hysteresis) and the profile index (hyp_profile_index)."""
+    data = data or HypData({HYP_LIMIT: {}, HYP_ALONGSIDE: {}}, PLAIN_USD)
+    return {'v': HYP_VERSION, 'updated': int(now), 'limit': HYP_LIMIT, 'alongside': HYP_ALONGSIDE, 'unit': hyp_unit_json(data.unit),
+            'gate': hyp_gate(), 'candidates': [hyp_evaluate(data, spec) for spec in HYP_SEEDS]}
+
+
+def hypothesis_write(state, path=HYPOTHESIS):
+    """Write hypothesis.json atomically (the temp file is renamed over the old one)."""
+    atomic_write(path, json.dumps(state, indent=1) + '\n')
+
+
+def hypothesis_read(path=HYPOTHESIS):
+    """The previous hypothesis.json for the hysteresis (read-only): the dict of a v2 file, None when it is missing, unreadable
+    or of another version (a v1 file holds no hysteresis state and is overwritten by the next daily run)."""
+    try:
+        with open(path) as f:
+            state = json.load(f)
+    except (OSError, ValueError):
+        return None
+    return state if isinstance(state, dict) and state.get('v') == HYP_VERSION else None
+
+
+def hyp_day(epoch):
+    """The UTC date of an epoch as `YYYY-MM-DD` (the unit the hysteresis counts runs in)."""
+    return datetime.datetime.fromtimestamp(epoch, datetime.timezone.utc).date().isoformat()
+
+
+def hyp_clean(state):
+    """A hysteresis state {promoted_since, mode, fail_streak} from a file, checked: anything malformed = not promoted."""
+    if not isinstance(state, dict):
+        return dict(HYP_NOT_PROMOTED)
+    since, mode, streak = state.get('promoted_since'), state.get('mode'), state.get('fail_streak')
+    if not isinstance(since, str) or mode not in PROFILE_MODE_DIGIT:
+        return dict(HYP_NOT_PROMOTED)
+    return {'promoted_since': since, 'mode': mode, 'fail_streak': streak if isinstance(streak, int) and streak >= 0 else 0}
+
+
+def hyp_carried(previous, candidate_id, day):
+    """The hysteresis state a daily run on `day` starts from: that candidate's state in the previous file (hypothesis_read), or,
+    when the previous run counted the same UTC day, the state before that day, so a second run on one day replaces that day's
+    count instead of adding one. Not promoted when the file or the candidate (a new id = a new window) is missing."""
+    for c in (previous or {}).get('candidates') or []:
+        if isinstance(c, dict) and c.get('id') == candidate_id and isinstance(c.get('hysteresis'), dict):
+            h = c['hysteresis']
+            return hyp_clean(h.get('before') if h.get('day') == day else h)
+    return dict(HYP_NOT_PROMOTED)
+
+
+def hyp_step(carried, candidate, day):
+    """One daily step of the hysteresis of a candidate (owner decision 2026-11-27) -> (state, change). Promotion needs the full
+    gate (this run's verdict `promoted` with a measured mode). A promoted window is demoted at once when its index is inside
+    1 +/- HYP_BAND (or unknown), or when the gate fails on HYP_DEMOTE_AFTER runs in a row; a passing run resets the count. A
+    window whose index has crossed to the other mode is promoted afresh under it when it passes, else demoted."""
+    index, mode = candidate['index']['value'], candidate['mode']
+    passing = candidate['verdict'] == 'promoted' and mode in PROFILE_MODE_DIGIT
+    fresh = {'promoted_since': day, 'mode': mode, 'fail_streak': 0}
+    if carried['promoted_since'] is None:
+        return (fresh, 'promoted') if passing else (dict(HYP_NOT_PROMOTED), None)
+    if index is None or HYP_MODE_ECO <= index <= HYP_MODE_PEAK:
+        return dict(HYP_NOT_PROMOTED), 'demoted: the index is inside the band'
+    if mode != carried['mode']:
+        return (fresh, 'promoted') if passing else (dict(HYP_NOT_PROMOTED), 'demoted: the index crossed to the other mode')
+    if passing:
+        return dict(carried, fail_streak=0), 'kept'
+    streak = carried['fail_streak'] + 1
+    if streak >= HYP_DEMOTE_AFTER:
+        return dict(HYP_NOT_PROMOTED), 'demoted: the gate failed on %d runs in a row' % streak
+    return dict(carried, fail_streak=streak), 'held: the gate failed (%d of %d runs)' % (streak, HYP_DEMOTE_AFTER)
+
+
+def hyp_hysteresis(state, previous):
+    """A hypothesis_state with the hysteresis of the daily runs applied: per candidate `gate_verdict` = this run's own verdict,
+    `verdict` = `promoted` while the window stays promoted (held through failing runs), else the gate's, and `hysteresis` =
+    {promoted_since, mode, fail_streak, day (the UTC date of state['updated']), before (the state the day started from),
+    change}. `previous` = hypothesis_read() (None = nothing promoted before). The daily run writes the result; the read-only
+    reports only show it. Returns a new dict; neither argument is changed."""
+    day = hyp_day(state['updated'])
+    candidates = []
+    for c in state['candidates']:
+        before = hyp_carried(previous, c['id'], day)
+        after, change = hyp_step(before, c, day)
+        candidates.append(dict(c, gate_verdict=c['verdict'], verdict='promoted' if after['promoted_since'] else c['verdict'],
+                               hysteresis=dict(after, day=day, before=before, change=change)))
+    return dict(state, candidates=candidates)
+
+
+def hyp_profile_index(state, slot_load):
+    """A hypothesis state with the profile index added (owner decision 2026-11-27): `profile_norm` = {mean_index: m of
+    profile_norm over `slot_load`, basis} and per candidate `profile_index` = its index / m when it is promoted (what profile
+    lines 3, 4 and 8 carry), else None. The gate index stays relative to the control. Returns a new dict."""
+    promotions = hyp_promotions(state)
+    norm = profile_norm(promotions, slot_load)
+    promoted = {p.id for p in promotions}
+    return dict(state, profile_norm={'mean_index': round(norm, 4), 'basis': PROFILE_NORM_BASIS},
+                candidates=[dict(c, profile_index=hyp_round(c['index']['value'] / norm) if c['id'] in promoted else None)
+                            for c in state['candidates']])
+
+
+def hyp_promotions(state):
+    """The promoted windows of a hypothesis state (verdict `promoted` with a measured mode; after hyp_hysteresis that includes
+    a window held through failing runs), in the order of HYP_SEEDS, with the gate index; [] for None. The only source of the
+    `modes` profile: nothing else promotes a window."""
+    out = []
+    for c in (state or {}).get('candidates', []):
+        if c['verdict'] == 'promoted' and c['mode'] in PROFILE_MODE_DIGIT and c['index']['value']:
+            window = HypWindow(tuple(c['window']['days']), tuple(tuple(r) for r in c['window']['hours']))
+            out.append(Promotion(c['id'], window, c['index']['value'], c['mode']))
+    return out
+
+
+HYP_ITEM_LABELS = (('days_inside', 'days in'), ('days_control', 'days ctl'), ('weekends', 'weekends'),
+                   ('ci_half_width', 'CI half-width'), ('ci_outside_band', 'CI'), ('halves_stable', 'halves'), ('perm_pass', 'perm'))
+
+
+def hyp_counter_text(label, counter):
+    """`label have/need` (`have/<=max` for an upper bound; `-` = unknown)."""
+    have = '-' if counter['have'] is None else '%g' % counter['have']
+    return '%s %s/%s' % (label, have, '<=%g' % counter['max'] if 'max' in counter else '%g' % counter['need'])
+
+
+def hypothesis_lines(state):
+    """The short human table of --hypothesis (and of the --burn candidate section): per candidate the 5h index with its CI,
+    the weekly index alongside, the verdict and the name (from the measurement only), then the have/need of every gate item."""
+    gate, unit = state['gate'], state['unit']['name']
+    ci = lambda c: '%.2f..%.2f' % tuple(c) if c else '-'
+    value = lambda v: '%.2f' % v if v is not None else '-'
+    lines = ['hypotheses on the %s limit in %s (%s): window points per %s over the weekday control %s; %s alongside (shown, '
+             'must not contradict, not a gate item); names only from the measured index' % (
+                 state['limit'], unit, state['unit']['basis'], unit, HYP_CONTROL[0], state['alongside']),
+             'gate: >= %d days with data in each group (>= %d weekends for a weekend window), 90%% CI half-width <= %g and outside '
+             '1 +/- %g, both halves on that side, permutation vs the control p <= %g (weekday windows: block placement, the '
+             'weekend: whole-day relabelling; %d placements); all pass -> promoted' % (
+                 gate['days_each_group'], gate['weekends'], gate['ci_half_width_max'], gate['ci_band'], gate['perm_p_max'],
+                 gate['perm_placements']),
+             'a promoted window is demoted when its index is inside the band, or when the gate fails on %d daily runs in a row' % (
+                 gate['demote_after_runs'])]
+    for c in state['candidates']:
+        wk = c['wk']
+        lines.append('')
+        lines.append('%-16s expect %-4s %s idx %-5s CI %-11s %s idx %-5s CI %-11s %-13s mode %s%s%s' % (
+            c['id'], c['expect'], state['limit'], value(c['index']['value']), ci(c['index']['ci']), state['alongside'],
+            value(wk['index']), ci(wk['ci']), c['verdict'], c['mode'] or '-',
+            ' (contradicts the published label)' if c['contradicts_label'] else '',
+            ' (%s contradicts the %s direction)' % (state['alongside'], state['limit']) if wk['contradicts'] else ''))
+        hysteresis = c.get('hysteresis') or {}
+        if hysteresis.get('promoted_since'):
+            lines.append('  promoted since %s%s%s' % (
+                hysteresis['promoted_since'],
+                '; held: the gate says %s, failed on %d of %d runs' % (c['gate_verdict'], hysteresis['fail_streak'], gate['demote_after_runs'])
+                if c.get('gate_verdict') != 'promoted' else '',
+                '; profile idx %s (vs the all-hours average)' % value(c['profile_index']) if c.get('profile_index') is not None else ''))
+        elif (hysteresis.get('change') or '').startswith('demoted'):
+            lines.append('  %s' % hysteresis['change'])
+        perm = c['perm']
+        lines.append('  have/need: ' + '  '.join(hyp_counter_text(label, c['counters'][key]) for key, label in HYP_ITEM_LABELS)
+                     + ('  (p %g, n %d)' % (perm['p'], perm['n']) if perm['evaluated'] else ''))
+        if perm['evaluated'] and perm.get('null') == 'days':
+            lines.append('  permutation: whole-day relabelling on the hours %s UTC (window idx there %s)' % (
+                ','.join('%02d-%02d' % tuple(r) for r in perm['hours']), value(perm['observed'])))
+        if not perm['evaluated']:
+            lines.append('  permutation not evaluated: %s' % perm['reason'])
+    return lines
+
+
+def hypothesis_now():
+    """The hypotheses evaluated now, read-only: the raw axes, the unit the daily run accepted (unit_from_profile), the known
+    windows and the profile's flagged outside-use hours left out; the hysteresis step from the last hypothesis.json and the
+    profile index over the profile's load line are applied in memory (nothing is written, so a report never advances a
+    count). -> (state, HypData), None without data."""
+    rows, buckets = read_history_rows(), unit_buckets(token_axis_paths())
+    if not rows or not buckets:
+        return None
+    data = hyp_data(rows, buckets, unit_from_profile(), [(w.start, w.end) for w in read_known_outside()] + flagged_spans())
+    if not data.cells[HYP_LIMIT] and not data.cells[HYP_ALONGSIDE]:
+        return None
+    state = hyp_hysteresis(hypothesis_state(data, time.time()), hypothesis_read())
+    return hyp_profile_index(state, profile_slot_load()), data
+
+
+def hyp_header(data):
+    """The first line of --hypothesis: the days of the 5h and wk cells and the span of the 5h ones in UTC."""
+    days = {limit: hyp_days(cells) for limit, cells in data.cells.items()}
+    iso = lambda day: datetime.datetime.fromtimestamp(day * 86400, datetime.timezone.utc).date().isoformat() if day is not None else '-'
+    five = days[HYP_LIMIT]
+    return '%s segments: %d days (%s .. %s UTC); %s segments: %d days; cost unit %s' % (
+        HYP_LIMIT, len(five), iso(five[0] if five else None), iso(five[-1] if five else None), HYP_ALONGSIDE,
+        len(days[HYP_ALONGSIDE]), data.unit.name)
+
+
+def hypothesis_report():
+    """--hypothesis [--account KEY]: the candidates evaluated now (hypothesis_now; read-only, nothing is written)."""
+    got = hypothesis_now()
+    if got is None:
+        print('no usable segments yet (need history steps of one 5h / weekly window plus token buckets)')
+        return
+    state, data = got
+    print(hyp_header(data))
+    print('\n'.join(hypothesis_lines(state)))
 
 
 def collect_guarded():
-    """--collect, the one entry for cron and the status lines: the collector. A crash is counted; after
+    """--collect, the one entry for the status lines: the collector. A crash is counted; after
     COLLECT_STOP_AFTER in a row it stops for good (the status lines then do not even start it) until `--resume`."""
     stop, fp = os.path.join(HSL_STATE, 'collect-stopped.lock'), os.path.join(HSL_STATE, 'collect-fails')
     if os.path.exists(stop):
@@ -1373,12 +2674,21 @@ def health():
 
 
 def main():
+    if '--burn-table' in sys.argv[1:]:
+        burn_table(width=burn_table_width(sys.argv[1:]))
+        return
+    if '--hypothesis' in sys.argv[1:]:
+        hypothesis_report()
+        return
     if '--burn' in sys.argv[1:]:
         burn_report()
-        burn_fit()
+        unit_report()
         return
     if '--health' in sys.argv[1:]:
         health()
+        return
+    if '--quarantine-history' in sys.argv[1:]:
+        quarantine_history(HISTORY, WKRESET, dry_run='--dry-run' in sys.argv[1:])
         return
     if '--resume' in sys.argv[1:]:
         for d, n in ((HSL_STATE, 'collect-stopped.lock'), (HSL_STATE, 'collect-fails')):
@@ -1391,13 +2701,105 @@ def main():
     if '--collect' in sys.argv[1:]:
         collect_guarded()
         return
-    if '--account' not in sys.argv[1:] and '--wk-x100' not in sys.argv[1:]:   # no account named: every account in turn (cron, by hand)
+    if '--account' not in sys.argv[1:] and '--wk-x100' not in sys.argv[1:]:   # no account named: every account in turn (by hand)
         others = [k for k, _ in ACCOUNTS if k != ACCT]
         analyze_account()
         for k in others:
             subprocess.run([sys.executable, '-I', os.path.abspath(__file__), '--account', k] + sys.argv[1:], check=False)
         return
     analyze_account()
+
+
+PROFILE_FLAT, PROFILE_MODES = 'flat', 'modes'      # profile line 6; the status line reads lines 5 and 8 only when it is `modes`
+PROFILE_MODE_DIGIT = {'eco': '0', 'peak': '2'}    # line 5 inside a promoted window; every other hour is 1 (no mode)
+PROFILE_NORM_BASIS = ('load-weighted mean of the gate index over the hours of the week (the promoted index inside a promoted '
+                      'window, 1 elsewhere; weights = the mean U per hour of the week, profile line 2); profile lines 3/4/8 = '
+                      'index / mean_index, line 4 elsewhere = 1 / mean_index')
+
+
+def profile_promotion_of(promotions, slot):
+    """The promoted window (the first of `promotions`) that holds a slot of the week (epoch hour % 168), None outside them."""
+    return next((p for p in promotions if hyp_inside(p.window, slot // 24, slot % 24)), None)
+
+
+def profile_norm(promotions, slot_load):
+    """m = the load-weighted mean of the gate index over the 168 hours of the week (owner decision 2026-11-27): the index of
+    the promoted window that holds an hour (profile_promotion_of), 1 in every other hour, weighted by `slot_load` (the mean U
+    per hour of the week; profile line 2 up to the scale). Why: the gate index is relative to the control, but the scale
+    (line 1), the load (line 2) and the work base (line 7) average all hours, and the status line expects L2[i] x L4[i] / 100
+    per hour (calc_bo, calc_rel). Dividing every speed by m makes the load-weighted mean of L4 exactly 100, so the expected
+    use of a week of load equals the flat profile's and only its spread over the hours changes. 1 without a promotion or load."""
+    total = sum(slot_load or ())
+    if not promotions or total <= 0:
+        return 1.0
+    weighted = 0.0
+    for slot, load in enumerate(slot_load):
+        hit = profile_promotion_of(promotions, slot)
+        weighted += load * (hit.index if hit is not None else 1.0)
+    return weighted / total
+
+
+def profile_modes(promotions, slot_load=None):
+    """Lines 3, 4, 5, 6 and 8 of the profile for the promoted windows (hyp_promotions; docs/analysis-model-a2.md "Consumers"),
+    the speeds renormalised to the all-hours average by m = profile_norm(promotions, slot_load) (m = 1 without `slot_load`).
+    Inside a promoted window (the first that holds a slot of the week, slot = epoch hour % 168): L4 and L8 = its index / m x100,
+    L5 = 0 (eco) / 2 (peak); everywhere else L4 = 1 / m x100, L8 0, L5 1. L3 = `eco - peak` x100 (index / m), `-` for a mode not
+    promoted (several windows of one mode: the index nearest 1, the cautious one; L8 holds each window's own). No promotion =
+    the flat shape."""
+    norm = profile_norm(promotions, slot_load)
+    x100 = lambda index: str(int(round(index / norm * 100)))
+    speed, digits, factor = [x100(1.0)] * SLOTS, ['1'] * SLOTS, ['0'] * SLOTS
+    for slot in range(SLOTS):
+        hit = profile_promotion_of(promotions, slot)
+        if hit is not None:
+            speed[slot] = factor[slot] = x100(hit.index)
+            digits[slot] = PROFILE_MODE_DIGIT[hit.mode]
+    by_mode = {mode: min((p.index for p in promotions if p.mode == mode), key=lambda x: abs(x - 1), default=None)
+               for mode in PROFILE_MODE_DIGIT}
+    l3 = ' '.join('-' if v is None else x100(v) for v in (by_mode['eco'], None, by_mode['peak']))
+    return l3, ' '.join(speed), ''.join(digits), PROFILE_MODES if promotions else PROFILE_FLAT, ' '.join(factor)
+
+
+def profile_text(load, work_base, updated, scale, coverage_days, promotions=(), slot_load=None):
+    """The 8 lines of the shell-readable profile (docs/architecture.md "Profile format"): `load` = line 2 and `work_base` =
+    line 7 as text (`-` when unknown), the scale `-` when None; lines 3-6 and 8 from profile_modes(promotions, slot_load): the
+    flat shape (`- - -`, 168 x 100, 168 x 1, `flat`, 168 x 0) without a promotion, else `modes` with the promoted windows,
+    renormalised over `slot_load` (the mean U per hour of the week)."""
+    l3, l4, l5, l6, l8 = profile_modes(promotions, slot_load)
+    return '%d %s %.1f\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n' % (
+        updated, ('%.6f' % scale) if scale else '-', coverage_days, load, l3, l4, l5, l6, work_base, l8)
+
+
+def profile_slot_load(path=OUT):
+    """Profile line 2 (the load per hour of the week) as 168 numbers for the profile index of the read-only reports; None when
+    the profile, its line 2 or a number is missing (read-only)."""
+    try:
+        with open(path) as f:
+            lines = f.read().split('\n')
+        values = [float(x) for x in lines[1].split()]
+    except (OSError, IndexError, ValueError):
+        return None
+    return values if len(values) == SLOTS else None
+
+
+def burn_factors_of(hypotheses, error=None):
+    """The slim `burn_factors` of profile.json: the profile shape, the promoted windows (hyp_promotions) and per candidate of
+    `hypotheses` (hypothesis_state, with the hysteresis and the profile index when the daily run added them) its effective
+    verdict, the gate's own, the 5h index, 90 % CI, profile index, measured mode, the wk index alongside, since when it is
+    promoted and its failing runs; a note instead of the candidates while they are not evaluated (None), with `error` when the
+    evaluation failed."""
+    promoted = [p.id for p in hyp_promotions(hypotheses)]
+    if hypotheses is None:
+        candidates = 'not evaluated: %s' % error if error else 'not evaluated yet'
+    else:
+        candidates = {c['id']: {'verdict': c['verdict'], 'gate_verdict': c.get('gate_verdict', c['verdict']),
+                                'index': c['index']['value'], 'ci': c['index']['ci'], 'profile_index': c.get('profile_index'),
+                                'mode': c['mode'], 'wk_index': c['wk']['index'],
+                                'promoted_since': (c.get('hysteresis') or {}).get('promoted_since'),
+                                'fail_streak': (c.get('hysteresis') or {}).get('fail_streak', 0)} for c in hypotheses['candidates']}
+    return {'shape': PROFILE_MODES if promoted else PROFILE_FLAT, 'promoted': promoted,
+            'limit': hypotheses['limit'] if hypotheses else HYP_LIMIT, 'unit': hypotheses['unit']['name'] if hypotheses else None,
+            'candidates': candidates, 'detail': os.path.basename(HYPOTHESIS)}
 
 
 def analyze_account():
@@ -1452,84 +2854,108 @@ def analyze_account():
                               'token_buckets_appended': append_tokens(st['msgs'], now, '%s@%s' % (TOKENS, host), host)}
     except OSError as e:
         tok_new = 'error: %s' % e
-    o_hours, o_flag, o_med = outside_use(now, st['msgs'])
+    # ---- unit U (R1, slice 4): refit daily on the 5h blocks of the last UNIT_FIT_DAYS days; plain $ unless it is accepted ----
+    known = read_known_outside()
+    h_rows, u_buckets = read_history_rows(), unit_buckets(token_axis_paths())
+    try:
+        fit = unit_fit(*unit_blocks(h_rows, u_buckets, known)) if h_rows and u_buckets else \
+            UnitFit(PLAIN_USD, False, 'no limit history or token axis yet')
+    except Exception as e:                            # never lose the profile because of the fit: plain $
+        print('unit fit failed: %s: %s' % (type(e).__name__, e), file=sys.stderr)
+        fit = UnitFit(PLAIN_USD, False, 'error: %s: %s' % (type(e).__name__, e))
+    unit = fit.unit
+    o_hours, o_flag, o_med, o_known = outside_use(now, st['msgs'], unit, known)
+    o_skip = set(o_flag) | o_known                    # outside use: not my cost (the detector's hours and the known windows)
+    excluded = [(w.start, w.end) for w in known] + [(s * SLOT, (s + 1) * SLOT) for s in o_flag]
+    u_scale = unit_scale(h_rows, u_buckets, unit, excluded) if h_rows and u_buckets else None
+    # ---- hypotheses (R1, slices 5-6): 5h index in the accepted unit + the gate, the hysteresis of the daily runs (the state of
+    # the last hypothesis.json); a promoted window is the only way to `modes` ----
+    hypotheses, hyp_error = None, None
+    try:
+        hypotheses = hyp_hysteresis(hypothesis_state(hyp_data(h_rows, u_buckets, unit, excluded), now), hypothesis_read())
+    except Exception as e:                            # never lose the profile because of the hypotheses: flat
+        hyp_error = '%s: %s' % (type(e).__name__, e)
+        print('hypotheses not evaluated: %s' % hyp_error, file=sys.stderr)
 
-    buckets = collections.defaultdict(float)
-    for slot, c, *_ in st['msgs'].values():
-        buckets[slot] += c
+    buckets, u_slots = collections.defaultdict(float), collections.defaultdict(float)
+    for v in st['msgs'].values():
+        buckets[v[0]] += v[1]
+        u_slots[v[0]] += message_u(v, unit)
     for k, c in st['frozen'].items():
         buckets[int(k)] += c
     cur = int(now) // SLOT
 
-    # ---- weekly profile: mean cost per slot-of-week over the last PROFILE_DAYS (missing = 0) ----
+    # ---- weekly profile: mean cost ($) and U per slot-of-week over the last PROFILE_DAYS (missing = 0; inside the message state) ----
     first = min(buckets) if buckets else cur
     cov0 = max(first, cur - PROFILE_DAYS * 24)
-    occ, tot = [0] * SLOTS, [0.0] * SLOTS
+    occ, tot, tot_u = [0] * SLOTS, [0.0] * SLOTS, [0.0] * SLOTS
     for s in range(cov0, cur):
         occ[s % SLOTS] += 1
         tot[s % SLOTS] += buckets.get(s, 0.0)
+        tot_u[s % SLOTS] += u_slots.get(s, 0.0)
     mean = [tot[i] / occ[i] if occ[i] else 0.0 for i in range(SLOTS)]
+    mean_u = [tot_u[i] / occ[i] if occ[i] else 0.0 for i in range(SLOTS)]
 
-    mf = analyze_factors(read_samples(), buckets, mean, skip=o_flag)
-    fm = mf['mode_factors']
-    fac = [x if x is not None else 1.0 for x in fm]                    # eco, norm, peak; 1 until anything is known
-    hx = mf.get('hourly_x100')                                         # the data's own factor of each hour of the week (x100; 0 = no data there)
-    sfac = [(hx[sw] or 100) / 100.0 if hx else fac[mode_of(sw * SLOT)] for sw in range(SLOTS)]   # burn speed of each hour of the week (1 where unknown)
-    wb = {sl_: c_ * sfac[sl_ % SLOTS] for sl_, c_ in buckets.items()}   # cost weighted by how fast its hour burns the limit: matrix 1 x matrix 2 then adds up to the real % of the week
-    # ---- calibration: % of the weekly limit per USD, from this week's cost vs current wk% ----
+    # ---- calibration: % of the weekly limit per U (R1: k_wk over the weekly segments of several weeks; plain $ = U while the
+    # unit is not accepted). Fewer than UNIT_KWK_MIN_POINTS: the previous scale of the same unit, else this week's ratio. ----
     lim = override or last_limits()
-    scale, basis = None, 'none'
-    if lim and lim[1] > now - 3600:
+    scale, basis, prev = None, 'none', st.get('cal') or None
+    if not override and u_scale and u_scale.k_wk:
+        scale, basis = u_scale.k_wk, 'multi-week: %.1f wk points / %s %.2f over %d weekly segments of the last %d days' % (
+            u_scale.wk_points, unit.name, u_scale.u, u_scale.segments, UNIT_KWK_DAYS)
+        st['cal'] = {'scale': scale, 'at': now, 'unit': unit.name, 'basis': 'multi-week'}
+    elif not override and prev and prev.get('unit', '$') == unit.name:
+        scale, basis = prev['scale'], 'previous calibration (%s, %s)' % (prev.get('basis', 'week-to-date'), unit.name)
+    elif lim and lim[1] > now - 3600:                 # the bootstrap (a new account, a change of the unit) and the test override
         wk_pct, week_start = (lim[0] + wk_credit_of(lim[1])) / 100.0, lim[1] - 604800
-        week_cost = sum(c for s, c in wb.items() if s * SLOT >= week_start)
-        o_wk = sum(o_hours[s][1] for s in o_flag if s * SLOT >= week_start)     # outside use: not my cost
-        o_cost = sum(wb.get(s, 0.0) for s in o_flag if s * SLOT >= week_start)
+        week_cost = sum(c for s, c in u_slots.items() if s * SLOT >= week_start)
+        o_wk = sum(o_hours[s][1] for s in o_skip if s * SLOT >= week_start)
+        o_cost = sum(u_slots.get(s, 0.0) for s in o_skip if s * SLOT >= week_start)
         wk_pct, week_cost = wk_pct - o_wk, week_cost - o_cost
+        cur_text = '$' if unit.name == '$' else 'U '
         if wk_pct >= 1.0 and week_cost > 0:
-            scale, basis = wk_pct / week_cost, 'this week: %.1f%% / $%.2f' % (wk_pct, week_cost) + (
-                ' (without %d outside-use hours: %.0f%% / $%.2f)' % (len([s for s in o_flag if s * SLOT >= week_start]), o_wk, o_cost) if o_wk or o_cost else '')
+            scale, basis = wk_pct / week_cost, 'this week: %.1f%% / %s%.2f' % (wk_pct, cur_text, week_cost) + (
+                ' (without %d outside-use hours: %.0f%% / %s%.2f)' % (len([s for s in o_skip if s * SLOT >= week_start]), o_wk, cur_text, o_cost) if o_wk or o_cost else '')
             if not override:
-                st['cal'] = {'scale': scale, 'at': now}
-    if scale is None and st.get('cal'):
-        scale, basis = st['cal']['scale'], 'previous calibration'
+                st['cal'] = {'scale': scale, 'at': now, 'unit': unit.name, 'basis': 'week-to-date'}
 
     if scale is not None:
-        line2 = ' '.join(str(int(round(m * scale * 1000))) for m in mean)   # MATRIX 1 (my load): thousandths of a % of the weekly limit per hour of the week, at the normal burn rate
+        line2 = ' '.join(str(int(round(m * scale * 1000))) for m in mean_u)   # MATRIX 1 (my load): thousandths of a % of the weekly limit per hour of the week
     else:
         line2 = '-'
-    line3 = ' '.join(str(int(round(x * 100))) if x is not None else '-' for x in fm)    # eco norm peak, hundredths
-    line4 = ' '.join(str(int(round(x * 100))) for x in sfac)   # MATRIX 2 (limit burn speed): factor x100 per hour of the week
-    line8 = ' '.join(str(x) for x in hx) if hx else '-'
-    line6 = 'prelim' if mf.get('prelim') else ('fit' if mf['grid'] else '-')           # how the factors were obtained
-    line5 = ''.join(str(mode_of(sw * SLOT)) for sw in range(SLOTS))   # the mode (0 eco, 1 normal, 2 peak) of each week slot: the status line follows these
-    # line 7: MY USUAL PACE WHILE WORKING - thousandths of a % of the weekly limit per ACTIVE hour at the normal burn
-    # rate (idle hours excluded, unlike matrix 1); the base of `work`. "-" until there is a calibration
+    # line 7: MY USUAL PACE WHILE WORKING - thousandths of a % of the weekly limit per ACTIVE hour (idle hours excluded,
+    # unlike matrix 1); the base of `work`. "-" until there is a calibration
     ar_usd, act_hours = active_rate([(v[8] if len(v) > 8 else v[0] * SLOT, v[1]) for v in st['msgs'].values()], cov0, cur)
-    line7 = '%d' % round(ar_usd * scale * 1000) if scale and ar_usd else '-'
-    tmp = OUT + '.tmp'
-    with open(tmp, 'w') as f:
-        f.write('%d %s %.1f\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n' % (now, ('%.6f' % scale) if scale else '-', (cur - cov0) / 24.0, line2, line3, line4, line5, line6, line7, line8))
-    os.replace(tmp, OUT)
+    ar_u, _ = active_rate([(v[8] if len(v) > 8 else v[0] * SLOT, message_u(v, unit)) for v in st['msgs'].values()], cov0, cur)
+    line7 = '%d' % round(ar_u * scale * 1000) if scale and ar_u else '-'
+    # the promoted speeds renormalised to the all-hours average over the load of line 2 (profile_norm); the index stays in
+    # hypothesis.json relative to the control, `profile_index` next to it
+    if hypotheses is not None:
+        hypotheses = hyp_profile_index(hypotheses, mean_u)
+    atomic_write(OUT, profile_text(line2, line7, now, scale, (cur - cov0) / 24.0, hyp_promotions(hypotheses), mean_u))
 
-    # ---- token burn per model / per mode / per hour of day, over the profile window ----
+    # ---- token burn per model / per registered window (hypothesis.json ids) / per hour of day, over the profile window ----
     hours = max((cur - cov0), 1.0)
-    modehours = [0.0] * 3
+    window_of_slot = lambda slot: hyp_window_of(slot * SLOT // 86400, slot * SLOT % 86400 // 3600)
+    by_window = lambda: {window_id: 0.0 for window_id, _ in HYP_WINDOWS}
+    window_hours, window_cost, window_out = by_window(), by_window(), by_window()
     for s_ in range(cov0, cur):
-        modehours[mode_of(s_ * SLOT)] += 1.0
+        window = window_of_slot(s_)
+        window_hours[window] = window_hours.get(window, 0.0) + 1.0
+        window_cost[window] = window_cost.get(window, 0.0) + buckets.get(s_, 0.0)
     models, by_hour, tot_tok = {}, [0.0] * 24, {'input': 0, 'output': 0, 'cache_read': 0, 'cache_write': 0}
-    out_by_mode = [0] * 3
     for slot, c, key, i_, o_, cr_, cw_, *_ in st['msgs'].values():
         if not (cov0 <= slot < cur):
             continue
-        md = mode_of(slot * SLOT)
+        window = window_of_slot(slot)
         by_hour[(slot * SLOT // 3600) % 24] += c
-        out_by_mode[md] += o_
+        window_out[window] = window_out.get(window, 0.0) + o_
         m = models.setdefault(key, {'messages': 0, 'cost_usd': 0.0,
                                     'tokens': {'input': 0, 'output': 0, 'cache_read': 0, 'cache_write': 0},
-                                    'cost_usd_by_mode(eco,norm,peak)': [0.0, 0.0, 0.0]})
+                                    'cost_usd_by_window': by_window()})
         m['messages'] += 1
         m['cost_usd'] += c
-        m['cost_usd_by_mode(eco,norm,peak)'][md] += c
+        m['cost_usd_by_window'][window] = m['cost_usd_by_window'].get(window, 0.0) + c
         for k_, v_ in (('input', i_), ('output', o_), ('cache_read', cr_), ('cache_write', cw_)):
             m['tokens'][k_] += v_
             tot_tok[k_] += v_
@@ -1538,7 +2964,7 @@ def analyze_account():
         m['share_of_cost'] = round(m['cost_usd'] / total_cost, 3)
         m['output_tokens_per_hour'] = round(m['tokens']['output'] / hours)
         m['cost_usd'] = round(m['cost_usd'], 2)
-        m['cost_usd_by_mode(eco,norm,peak)'] = [round(x, 2) for x in m['cost_usd_by_mode(eco,norm,peak)']]
+        m['cost_usd_by_window'] = {k_: round(x, 2) for k_, x in m['cost_usd_by_window'].items()}
 
     # ---- long-term daily measures log: one line per completed UTC day (survives the 15-day state window) ----
     have = set()
@@ -1555,14 +2981,7 @@ def analyze_account():
             d['tokens'][k_] += v_
         dm = d['models'].setdefault(key, {'cost_usd': 0.0, 'output': 0})
         dm['cost_usd'] += c; dm['output'] += o_
-    wk_last = {}
-    try:
-        for line in open(HISTORY):
-            p_ = line.split()
-            if len(p_) >= 2 and p_[0].isdigit() and p_[1].isdigit():
-                wk_last[time.strftime('%Y-%m-%d', time.gmtime(int(p_[0])))] = int(p_[1])
-    except OSError:
-        pass
+    wk_last = {time.strftime('%Y-%m-%d', time.gmtime(r_.t)): r_.wk for r_ in read_history_rows() if not r_.stale}
     today = time.strftime('%Y-%m-%d', time.gmtime(now))
     first_day = time.strftime('%Y-%m-%d', time.gmtime(cut * SLOT + 86400))      # first day with full data
     new = [d for d in sorted(days) if d < today and d >= first_day and d not in have]
@@ -1578,40 +2997,43 @@ def analyze_account():
                     r['wk_pct_x100_last_sample'] = wk_last[d]
                 f.write(json.dumps(r, separators=(',', ':')) + '\n')
 
-    share, modecost = [0.0] * 3, [0.0] * 3
-    for s in range(cov0, cur):
-        modecost[mode_of(s * SLOT)] += buckets.get(s, 0.0)
     summary = {
         'updated': int(now), 'messages': len(st['msgs']), 'coverage_days': round((cur - cov0) / 24.0, 1),
-        'scale_pct_per_usd': scale, 'calibration': basis,
+        'scale_pct_per_unit': scale, 'scale_unit': unit.name, 'calibration': basis,
+        'unit': unit_json(fit, u_scale),
         'avg_weekly_cost_usd': round(sum(mean), 2),
-        'avg_weekly_pct_at_scale': round(sum(mean) * scale, 1) if scale else None,
+        'avg_weekly_u': round(sum(mean_u), 2),
+        'avg_weekly_pct_at_scale': round(sum(mean_u) * scale, 1) if scale else None,
         'active_hours': round(act_hours, 1),
         'cost_usd_per_active_hour': round(ar_usd, 2) if ar_usd else None,
-        'wk_pct_per_active_hour (work base)': round(ar_usd * scale, 3) if scale and ar_usd else None,
+        'u_per_active_hour': round(ar_u, 2) if ar_u else None,
+        'wk_pct_per_active_hour (work base)': round(ar_u * scale, 3) if scale and ar_u else None,
         'token_log_buckets_appended': tok_new,
         'imports': imported or 'none (copies of other machines\' ~/.claude/projects go to %s/<host>/)' % IMPORTS,
         'outside_use': {
-            'median_5h_pct_per_usd': round(o_med, 3) if o_med else None,
+            'unit': unit.name,
+            'median_5h_pct_per_u': round(o_med, 3) if o_med else None,
             'hours_seen': len(o_hours),
-            'status': 'active' if o_med and sum(1 for h in o_hours.values() if h[2] >= OUT_MIN_USD) >= OUT_MIN_HOURS else
-                      'collecting (%d/%d hours with >= $%g)' % (sum(1 for h in o_hours.values() if h[2] >= OUT_MIN_USD), OUT_MIN_HOURS, OUT_MIN_USD),
+            'status': 'active' if o_med and sum(1 for sl, h in o_hours.items() if h[2] >= OUT_MIN_USD and sl not in o_known) >= OUT_MIN_HOURS else
+                      'collecting (%d/%d hours with >= %g U)' % (sum(1 for sl, h in o_hours.items() if h[2] >= OUT_MIN_USD and sl not in o_known), OUT_MIN_HOURS, OUT_MIN_USD),
             'flagged_hours_utc (excess 5h points)': {time.strftime('%Y-%m-%d %H', time.gmtime(s_ * SLOT)): x for s_, x in sorted(o_flag.items())},
             'excess_5h_points_total': round(sum(o_flag.values()), 1),
-            'rule': '5h step > %.0fx median x local cost + %.0f points; excluded from calibration and the mode fit' % (OUT_RATIO, OUT_MIN_PTS)},
-        'cost_usd_by_mode(eco,norm,peak)': [round(x, 2) for x in modecost],
+            'known_windows': [{'start': utc_text(w.start), 'end': utc_text(w.end), 'reason': w.reason} for w in known],
+            'known_windows_file': os.path.basename(KNOWN_OUTSIDE) + ' (this folder; edited by the owner, never written here)',
+            'rule': '5h step > %.0fx median x local U + %.0f points; the hours of the known windows are outside use by the owner\'s word; '
+                    'both are excluded from the calibration, k_wk and the hypotheses' % (OUT_RATIO, OUT_MIN_PTS)},
+        'cost_usd_by_window': {k_: round(x, 2) for k_, x in window_cost.items()},
         'wall_hours_covered': hours,
         'tokens_total': tot_tok,
         'output_tokens_per_hour': round(tot_tok['output'] / hours),
-        'cost_usd_per_hour_by_mode(eco,norm,peak)': [round(modecost[i] / modehours[i], 2) if modehours[i] else None for i in range(3)],
-        'output_tokens_per_hour_by_mode(eco,norm,peak)': [round(out_by_mode[i] / modehours[i]) if modehours[i] else None for i in range(3)],
+        'cost_usd_per_hour_by_window': {k_: round(window_cost[k_] / h_, 2) if h_ else None for k_, h_ in window_hours.items()},
+        'output_tokens_per_hour_by_window': {k_: round(window_out.get(k_, 0.0) / h_) if h_ else None for k_, h_ in window_hours.items()},
         'cost_usd_by_hour_utc_avg_per_day': [round(x / max(hours / 24.0, 1), 2) for x in by_hour],
-        'burn_factors': {k: v for k, v in mf.items() if k not in ('factors_slot', 'hourly_x100')},
+        'burn_factors': burn_factors_of(hypotheses, hyp_error),
         'models': models,
         'daily_measures_appended': new,
         'assumptions': 'cache write 1.25x/2x of input, Haiku 5.5 cache read 0.1x - assumed; only ratios matter',
     }
-    json.dump(summary, open(OUT + '.json', 'w'), indent=1)
     if not override:
         tmp = STATE + '.tmp'
         json.dump(st, open(tmp, 'w'))
@@ -1620,7 +3042,12 @@ def analyze_account():
         summary['connections'] = write_conn_profiles(now, {k: v for k, v in st['msgs'].items() if len(v) < 14})   # this machine only
     except Exception as e:                            # never lose the Claude profile because of another harness
         summary['connections'] = 'error: %s' % e
-    json.dump(summary, open(OUT + '.json', 'w'), indent=1)
+    if hypotheses is not None:
+        try:
+            hypothesis_write(hypotheses)              # v2 over whatever was there (an older file is never merged)
+        except OSError as e:
+            print('hypothesis.json not written: %s' % e, file=sys.stderr)
+    atomic_write(OUT + '.json', json.dumps(summary, indent=1))
     print(json.dumps(summary, indent=1))
 
 

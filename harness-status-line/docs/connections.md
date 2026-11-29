@@ -35,7 +35,7 @@ for `api.anthropic.com/`, which stays the default account `~/.claude`; nothing i
 - **The analyzer** runs every account in turn (`statusline-analyze.py`, or one: `--account <key>`, which is what a status
   line passes); the collector (`--collect`) scans all of them (state: `collect-state.json` for the default account,
   `collect-state.<key>.json` for the others). `imports/` (other machines' transcripts) belong to the default account only.
-- A new account starts with an empty history: `~` (preliminary) values for the first ~14 days, like the default one did.
+- A new account starts with an empty history: plain $ until its own unit fit is accepted and a flat profile (no mode) until one of its own candidate windows is promoted, like the default one.
 
 ## 2. Sources (the collector reads all of them, read-only)
 | harness | where | tokens | speed (duration) |

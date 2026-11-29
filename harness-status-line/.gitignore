@@ -10,7 +10,9 @@ docs/analyses/results/
 **/tokens@*
 **/analyze-state.json
 **/measures.jsonl
+**/hypothesis.json
 **/profile.json
+**/known-outside.json
 **/imports/
 *.jsonl
 *.prof

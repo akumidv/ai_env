@@ -1,15 +1,20 @@
 #!/bin/bash
 # Claude Code status line.
 # Order: model | agent/worktree | context+cache | mode: burn time work speed | 5h | wk [burnout] | git | cwd
-#   mode block: 🔥burn× time-to-next-burn-mode  work×  🐌spd× t/s [session]   (speed icon = endpoint load)
+#   mode block: 🔥burn× time-to-next-mode  work×  🐌spd× t/s [session]   (speed icon = endpoint load)
+# The mode group (icon, burn×, time) shows only while the profile promotes a mode for this hour; otherwise: work× 🐌spd× t/s [session]
 # Without rate_limits (API key, another endpoint) there is no burn: work× 🐌spd× t/s [session]
 # from the shared library (~/.local/share/harness-status-line/hsl-lib.sh), plus today's usage instead of 5h/wk.
 #
-# Inside Herdr (HC_TERMINAL_SOCKET and HC_TERMINAL_ID set, HSL_FULL != 1) the account-wide part (burn mode, next mode,
+# Inside Herdr (HC_TERMINAL_SOCKET and HC_TERMINAL_ID set, HSL_FULL != 1) the account-wide part (burn mode, next mode - both only with a mode,
 # work, speed, 5h, wk + forecast) goes to Herdr's status bar instead: on every fresh computation the script writes
 # $RT/terminals/<HC_TERMINAL_ID>.json (terminal -> account) and <account cache dir>/summary.json (the segments as
 # id/text/tone/tip) and prints only the per-session part: model | agent/worktree | context+cache | t/s [session] | git | cwd.
 # The fallback block without rate_limits is printed as before. Format owner: docs/architecture.md "Herdr summary".
+#
+# Diagnostics: while the flag file ~/.local/state/harness-status-line/dump-stdin exists, the raw stdin JSON of every refresh is
+# written to ~/.local/state/harness-status-line/stdin-<session tag>.json (mode 600, overwritten) - to see which fields Claude Code
+# really sends (README "Dump the raw input"). Off = one `[ -f ]` test, nothing else.
 #
 # Cheap by design:
 #  * runtime cache lives in tmpfs (/tmp/claude-sl-UID, RAM; account-level files in a per-account subfolder); durable data in ~/.local/state/harness-status-line/<account> (one folder per connection; api.anthropic.com = the default account)
@@ -34,7 +39,19 @@ if [ -n "$HC_TERMINAL_SOCKET" ] && [ -n "$HC_TERMINAL_ID" ] && [ "$HSL_FULL" != 
 
 # --- whole-line cache per session ------------------------------------------
 sid="x"
-[[ $input =~ \"session_id\":\"([^\"]+)\" ]] && sid=${BASH_REMATCH[1]//[^A-Za-z0-9_-]/}
+stag="-"   # history row tag: the first 8 chars of the session id, [a-z0-9] only; "-" = unknown
+if [[ $input =~ \"session_id\":\"([^\"]+)\" ]]; then
+    sid=${BASH_REMATCH[1]//[^A-Za-z0-9_-]/}
+    stag=${sid,,}; stag=${stag//[^a-z0-9]/}; stag=${stag:0:8}; [ -n "$stag" ] || stag="-"
+fi
+# --- opt-in capture of the raw input (see "Dump the raw input" in README.md) ---------------------------------------
+# The flag file exists -> the raw stdin JSON of this refresh goes to stdin-<stag>.json (mode 600, atomic). Placed before the
+# whole-line cache so every refresh is captured. Normal path = this one `[ -f ]` test (a builtin); the subshell (umask) and
+# `mv` run only while the flag is on. The file holds local paths and the session id: never leave the flag on.
+if [ -f "$HOME/.local/state/harness-status-line/dump-stdin" ]; then
+    ( umask 077; dump="$HOME/.local/state/harness-status-line/stdin-$stag.json"
+      printf '%s' "$input" > "$dump.$$" && mv -f "$dump.$$" "$dump" ) 2>/dev/null
+fi
 OUT_FILE="$RT/out-$sid"
 [ -n "$HERDR_TID" ] && OUT_FILE="$RT/out-$sid.h"   # the short in-Herdr line has its own cache ('.' never occurs in a sid)
 if [ -f "$OUT_FILE" ]; then
@@ -84,12 +101,10 @@ ANALYZER="$HOME/.local/share/harness-status-line/statusline-analyze.py"
 HSL_ANTH="$HOME/.local/state/harness-status-line/$ACCT"
 [ -d "$HSL_ANTH" ] || mkdir -p "$HSL_ANTH"
 
-# --- schedule constants (UTC) ------------------------------------------------
-# peak = weekdays PEAK_START..PEAK_END; eco = weekends + weekdays before ECO_END; else normal
-PEAK_LAST_DOW=5; PEAK_START=13; PEAK_END=19; ECO_END=8
-MODES=""   # from the profile (line 5): the mode of each of the 168 week slots (epoch hour % 168; 0 eco, 1 normal, 2 peak), derived from the data; empty = the schedule above
-HISTORY="$HSL_ANTH/history"   # LIMIT axis: "epoch wk%x100 5h%x100 weekReset 5hReset", on every whole-% change + 30 min heartbeat, kept forever (durable; token axis = .statusline-tokens)
-PROFILE="$HSL_ANTH/profile"       # line 2: my load matrix (168 hours of the week, 0.001% of the weekly limit); line 4: burn-speed matrix (168, x100); line 5: mode of each of the 168 hours; line 8: the hour's own burn factor x100; line 6: fit|prelim; line 7: my use per ACTIVE hour, 0.001% (statusline-analyze.py)
+# --- time-of-day mode: from the profile only (no published-schedule fallback) -----------------------------------
+MODES=""   # the mode of each of the 168 week slots (epoch hour % 168; 0 eco, 1 none, 2 peak), set only when profile line 6 = modes; empty = no mode known
+HISTORY="$HSL_ANTH/history"   # LIMIT axis: "epoch wk%x100 5h%x100 weekReset 5hReset [session_tag]" (tag = writer session, 8 chars, "-" unknown; older rows have 5 columns), on every whole-% change + 30 min heartbeat, kept forever (durable; token axis = .statusline-tokens)
+PROFILE="$HSL_ANTH/profile"       # line 2: my load matrix (168 hours of the week, 0.001% of the weekly limit); line 4: burn-speed matrix (168, x100); line 5: mode of each of the 168 hours (0 eco, 1 none, 2 peak), read only when line 6 = modes (flat or a legacy value = no mode); line 8: the hour's own burn factor x100; line 7: my use per ACTIVE hour, 0.001% (statusline-analyze.py)
 WKRESET="$HSL_ANTH/wkreset"     # "weekly_reset_epoch epoch wk_x100": the limits were reset by hand inside that weekly window (wk% dropped >= RESET_DROP), possibly only partly (e.g. one model); wk_x100 = the value right after it
 RESET_DROP=300                                   # x100: a wk% drop this big within one weekly window = manual reset (history has 1-point backward steps = noise, ignored)
 DAILY="$HSL_ANTH/daily"       # line1: day stamp; line2: weekly burn pace over 7 days, %/h x100 or "-"
@@ -165,7 +180,7 @@ fmt_until() {  # compact time until epoch/ISO $1; hours rounded up beyond a day
     else printf -v REPLY '%dm' $(( left / 60 )); fi
 }
 # Herdr summary (only inside Herdr): SUM = the account-wide segments as JSON objects, in display order
-SUM=(); MODE_NAME=(eco normal peak)
+SUM=(); MODE_NAME=(eco none peak)
 strip_ansi() {   # text without the ANSI colour sequences
     local s=$1 pre
     while [[ $s == *"$E["* ]]; do pre=${s%%"$E["*}; s=${s#*"$E["}; s=$pre${s#*m}; done
@@ -282,39 +297,43 @@ if [ -n "$tr_summary" ]; then
     fi
 fi
 
-# --- load mode (UTC schedule) + burn coefficient, right after the speed -----
-# Shows: mode icon, burn coefficient, then time until the NEXT mode in that mode's dimmed colour.
-mode_at() {   # $1 epoch -> MODE: 0 eco, 1 normal, 2 peak
-    local d=$(( $1 / 86400 )) h=$(( $1 % 86400 / 3600 )) dow
-    if [ "${#MODES}" -eq 168 ]; then MODE=${MODES:$(( $1 / 3600 % 168 )):1}; return; fi
-    dow=$(( (d + 3) % 7 + 1 ))
-    if [ "$dow" -le "$PEAK_LAST_DOW" ] && [ "$h" -ge "$PEAK_START" ] && [ "$h" -lt "$PEAK_END" ]; then MODE=2
-    elif [ "$dow" -gt "$PEAK_LAST_DOW" ] || [ "$h" -lt "$ECO_END" ]; then MODE=0
-    else MODE=1; fi
+# --- mode (promoted by the analyzer) + burn coefficient, right after the speed -----
+# Shows: mode icon, burn coefficient, then time until the NEXT change of the mode in that mode's dimmed colour.
+# A mode is known only when the profile says so (line 6 = modes; line 5 = the mode of each of the 168 week slots, 0 eco, 1 none,
+# 2 peak). Without it (flat, a legacy fit/prelim/-, no profile) and in a slot with digit 1 nothing is shown: no icon, no burn,
+# no next - an hour without a mode is "unknown", never "normal" (docs/analysis-model-a2.md).
+mode_at() {   # $1 epoch -> MODE: 0 eco, 1 none, 2 peak
+    if [ "${#MODES}" -eq 168 ]; then MODE=${MODES:$(( $1 / 3600 % 168 )):1}; else MODE=1; fi
 }
-M_ICON=("${E}[96m❄$R" "${E}[32m◆$R" '🔥')
-M_COL=("${E}[96m" "${E}[32m" "${E}[31m")
-M_DIM=("${E}[2;96m" "${E}[2;32m" "${E}[2;31m")
-# The mode only changes at schedule boundaries, so it is computed once and cached together with
-# the epoch of the next change; it is recomputed only when that moment passes.
-mf="$CACHE_DIR/mode"; mn=0; cur_mode=""; next_mode=""; hf_h=""; hfx=""
+M_ICON=("${E}[96m❄$R" "" '🔥')
+M_DIM=("${E}[2;96m" "${E}[2m" "${E}[2;31m")
+# The mode only changes at slot boundaries, so it is computed once and cached together with the epoch of the next
+# change (next_mode "-" = no next: no mode now, or no change within the week); recomputed when that moment passes.
+# mode2 = the cache of this shape; the older `mode` file is never read.
+mf="$CACHE_DIR/mode2"; mn=0; cur_mode=1; next_mode=""; hf_h=""; hfx=""
 [ -f "$mf" ] && { read -r mn cur_mode next_mode; read -r hf_h hfx; } < "$mf"
-# a fresher profile may carry other modes (line 5) and the per-hour burn factors (line 8, x100, 0 = no data for that hour)
+case "$cur_mode" in 0|1|2) ;; *) next_mode="" ;; esac
+case "$next_mode" in ''|-|0|1|2) ;; *) next_mode="" ;; esac
+# the hour's own burn factor (line 8, x100) comes with the profile; 0 = no data for that hour
 hnow=$(( now / 3600 ))
 if [ -z "$next_mode" ] || [ "$now" -ge "${mn:-0}" ] || [ "$PROFILE" -nt "$mf" ] || [ "$hf_h" != "$hnow" ]; then
-    hfx=""
+    hfx=""; MODES=""
     if [ -f "$PROFILE" ]; then
-        { read -r _; read -r _; read -r _; read -r _; read -r l5; read -r _; read -r _; read -r l8; } < "$PROFILE"
-        case "$l5" in ''|*[!0-9]*) ;; *) MODES=$l5 ;; esac
-        read -ra HFA <<< "$l8"; hfx=${HFA[$(( hnow % 168 ))]:--}
+        { read -r _; read -r _; read -r _; read -r _; read -r l5; read -r l6; read -r _; read -r l8; } < "$PROFILE"
+        if [ "$l6" = modes ]; then
+            case "$l5" in *[!012]*) ;; *) MODES=$l5 ;; esac
+            read -ra HFA <<< "$l8"; hfx=${HFA[$(( hnow % 168 ))]:--}
+        fi
     fi
-    mode_at "$now"; cur_mode=$MODE
+    mode_at "$now"; cur_mode=$MODE; next_mode="-"
     t=$(( (now / 3600 + 1) * 3600 ))
-    for (( i = 0; i < 200; i++ )); do
-        mode_at "$t"; [ "$MODE" -ne "$cur_mode" ] && break
-        t=$(( t + 3600 ))
-    done
-    next_mode=$MODE; mn=$t
+    if [ "$cur_mode" -ne 1 ]; then
+        for (( i = 0; i < 200; i++ )); do
+            mode_at "$t"; [ "$MODE" -ne "$cur_mode" ] && { next_mode=$MODE; break; }
+            t=$(( t + 3600 ))
+        done
+    fi
+    mn=$t
     printf '%s %s %s\n%s %s\n' "$mn" "$cur_mode" "$next_mode" "$hnow" "$hfx" > "$mf"
 fi
 until_next=$(( mn - now ))
@@ -375,15 +394,20 @@ fi
 if [ -n "$seven_x100" ] && [ -z "$lim_stale" ]; then
     # an idle session keeps passing the rate_limits of its last response: within one window the % never drops, so an
     # older window or a lower value than the last sample is stale and is not written (it made the history flip
-    # between sessions); hist-last: "epoch 5h% wk% rwe wk_x100 5h_x100 r5e"
+    # between sessions); hist-last: "epoch 5h% wk% rwe wk_x100 5h_x100 r5e" (epoch = when the last sample was written).
+    # c_epoch = the time of this session's last assistant response = the age of the rate_limits it carries. A LOWER reading
+    # (wk, or 5h in one 5h window) counts as a manual reset only if that response is NEWER than the last sample (hl): an idle
+    # session re-passes the rate_limits of its last response; when they sit RESET_DROP or more below the last sample they
+    # would read as a "reset" on every refresh (2026-11-26: ~450 flip-flop rows, a false wkreset line). Unknown c_epoch = stale.
     hl=0; hf=""; hw=""; hr=""; hx=0; h5=""; h5r=""
     [ -f "$CACHE_DIR/hist-last" ] && read -r hl hf hw hr hx h5 h5r < "$CACHE_DIR/hist-last"
     case "$hr$hx" in *[!0-9]*) hr=0; hx=0 ;; esac; case "$h5$h5r" in ''|*[!0-9]*) h5=""; h5r="" ;; esac
     hok=1; wk_reset=""
     if [ "${rwe:-0}" -lt "${hr:-0}" ]; then hok=""
     elif [ "${rwe:-0}" = "$hr" ] && [ "$seven_x100" -lt "${hx:-0}" ]; then
-        # a fresh response far below the last sample in the same weekly window: the limits were reset by hand
-        if [ $(( hx - seven_x100 )) -ge "$RESET_DROP" ]; then wk_reset=1; else hok=""; fi
+        # a fresh response far below the last sample in the same weekly window: the limits were reset by hand, but only
+        # when the response is newer than the last sample; an older (or unknown-age) one is a stale replay: nothing is written
+        if [ $(( hx - seven_x100 )) -ge "$RESET_DROP" ] && [ "${c_epoch:-0}" -gt "${hl:-0}" ]; then wk_reset=1; else hok=""; fi
     fi
     if [ -n "$five_x100" ] && [ -n "$r5e" ] && [ -n "$h5r" ] && [ -z "$wk_reset" ]; then
         if [ "$r5e" -lt "$h5r" ] || { [ "$r5e" = "$h5r" ] && [ "$five_x100" -lt "$h5" ]; }; then hok=""; fi
@@ -391,7 +415,7 @@ if [ -n "$seven_x100" ] && [ -z "$lim_stale" ]; then
     if [ -n "$hok" ]; then
         # an unknown 5h (expired window) is not a change; hist-last keeps the last known 5h for the checks above
         if [ $(( now - ${hl:-0} )) -ge 1800 ] || [ "$seven_pct" != "$hw" ] || { [ -n "$five_pct" ] && [ "$five_pct" != "$hf" ]; }; then
-            printf '%s %s %s %s %s\n' "$now" "$seven_x100" "${five_x100:--}" "${rwe:-0}" "${r5e:--}" >> "$HISTORY"
+            printf '%s %s %s %s %s %s\n' "$now" "$seven_x100" "${five_x100:--}" "${rwe:-0}" "${r5e:--}" "$stag" >> "$HISTORY"
             if [ -n "$wk_reset" ]; then      # the week now counts from the response that showed it (older responses = stale)
                 wkr_rw=$rwe; wkr_t=$now; wkr_w=$seven_x100; [ "${c_epoch:-0}" -gt 0 ] && wkr_t=$c_epoch
                 printf '%s %s %s\n' "$wkr_rw" "$wkr_t" "$wkr_w" > "$WKRESET"
@@ -539,45 +563,49 @@ if [ "$bk" != "$bkey" ] || [ $(( now - ${bt:-0} )) -ge "$REL_TTL" ] || { [ -f "$
     b_mult=""; rel=""
     calc_burn; calc_rel; calc_bo
     if [ -f "$PROFILE" ] && { [ "$PROFILE" -nt "$bf" ] || [ "$mfn" = "-" ]; }; then
-        { read -r _; read -r _; read -r mfe mfn mfp; read -r _; read -r _; read -r pre; } < "$PROFILE"   # mode factors x100 (eco norm peak) + fit/prelim (line 6)
+        { read -r _; read -r _; read -r mfe mfn mfp; read -r _; read -r _; read -r pre; } < "$PROFILE"   # mode factors x100 (line 3: eco - peak; norm unused) + line 6 (kept in the cache layout, not shown)
     fi
     printf '%s\n%s %s %s %s %s %s %s %s %s\n' "$now" "$bkey" "${b_mult:--}" "${rel:--}" "$bo" "${proj:--}" "${pre:--}" "${mfe:--}" "${mfn:--}" "${mfp:--}" > "$bf"
 fi
 [ "$b_mult" = "-" ] && b_mult=""; [ "$rel" = "-" ] && rel=""
-seg=${M_ICON[$cur_mode]}
 fmt_x() {   # x100 -> ".4" / "1" / "1.4" (no leading zero below 1, no ".0")
     local v=$(( ($1 + 5) / 10 ))
     if [ $(( v % 10 )) -eq 0 ]; then REPLY=$(( v / 10 ))
     elif [ "$v" -lt 10 ]; then REPLY=".$v"
     else REPLY="$(( v / 10 )).$(( v % 10 ))"; fi
 }
-# burn = how fast the LIMIT burns in this mode (1 = normal; eco/peak measured from history by the analyzer, shown after
-# the mode icon), work = my pace vs usual for this time
+# burn = how fast the LIMIT burns in this mode (1 = normal; the mode's measured index, shown after the mode icon),
+# work = my pace vs usual for this time. Both groups exist only while a mode is promoted (cur_mode 0 or 2).
 # Two separate numbers, no combined one (so you can steer: work more while the limit burns slowly, less while fast):
 #   work = my pace vs my own average for the same hours (rel; >1 = busier than usual); cyan <.75; red >1.5, or >1.25
 #          while the limit burns fast (burn >1.05)
-#   burn = how fast the limit burns in the current mode vs normal (1 = normal; "~" = preliminary); green <.95, red >1.05, else dim
-mf=""; nod=""; [ "$hfx" = 0 ] && { nod=1; seg="${E}[2m·$R"; }   # this hour has no data in the profile: a dim dot instead of the mode icon (no number)
-if [ -n "$rel" ]; then
-    case "$hfx" in ''|-) case $cur_mode in 0) mf=$mfe ;; 1) mf=$mfn ;; *) mf=$mfp ;; esac ;; *) mf=$hfx ;; esac   # this hour's own factor (data), else the mode's
+#   burn = how fast the limit burns in the current mode vs normal (1 = normal); green <.95, red >1.05, else dim
+mf=""
+if [ "$cur_mode" -ne 1 ] && [ -n "$rel" ]; then
+    case "$hfx" in ''|-|0) case $cur_mode in 0) mf=$mfe ;; *) mf=$mfp ;; esac ;; *) mf=$hfx ;; esac   # this hour's own factor (data), else the mode's (profile line 3)
     case "$mf" in ''|0|-|*[!0-9]*) mf="" ;; esac
 fi
-# Order: burn icon + burn× + time to the next burn mode | work× (mine) | speed icon + spd× + tokens/s.
-# Without burn (no limits): work× 🐌spd× t/s. spd× = this session's t/s (5 min) ÷ the model's median, else all sessions 15 min.
-bseg=$seg
+# Order: burn icon + burn× + time to the next mode change | work× (mine) | speed icon + spd× + tokens/s.
+# Without a mode: work× 🐌spd× t/s. Without burn (no limits): the same. spd× = this session's t/s (5 min) ÷ the model's median, else all sessions 15 min.
+bseg=""
 # tones of the Herdr summary follow the colour chosen here: t_burn (burn), t_work (work), t_fc (forecast)
-t_burn="mode-${MODE_NAME[$cur_mode]}"; tip="${MODE_NAME[$cur_mode]} mode"
-[ -n "$nod" ] && { t_burn=dim; tip="no data for this hour yet"; }
-if [ -n "$mf" ]; then
-    fmt_x "$mf"; tl=""; [ "$pre" = "prelim" ] && tl="~"
-    if [ "$mf" -lt 95 ]; then bc="${E}[32m"; t_burn=good; elif [ "$mf" -gt 105 ]; then bc="${E}[31m"; t_burn=bad; else bc="${E}[2m"; t_burn=dim; fi
-    bseg="$bseg$bc$tl$REPLY×$R"
-    tip="$tip: the limit burns $tl$REPLY× vs normal${tl:+ (preliminary)}"
+if [ "$cur_mode" -ne 1 ]; then
+    bseg=${M_ICON[$cur_mode]}
+    t_burn="mode-${MODE_NAME[$cur_mode]}"; tip="${MODE_NAME[$cur_mode]} mode"
+    if [ -n "$mf" ]; then
+        fmt_x "$mf"
+        if [ "$mf" -lt 95 ]; then bc="${E}[32m"; t_burn=good; elif [ "$mf" -gt 105 ]; then bc="${E}[31m"; t_burn=bad; else bc="${E}[2m"; t_burn=dim; fi
+        bseg="$bseg$bc$REPLY×$R"
+        tip="$tip: the limit burns $REPLY× vs normal"
+    fi
+    [ -n "$HERDR_TID" ] && sum_add burn "$bseg" "$t_burn" "$tip"
+    if [ "$next_mode" != "-" ]; then
+        fmt_secs "$until_next"; nx=$REPLY
+        bseg="$bseg ${M_DIM[$next_mode]}$nx$R"
+        if [ "$next_mode" -eq 1 ]; then t_next=dim; tip="until this mode ends"; else t_next="mode-${MODE_NAME[$next_mode]}"; tip="until ${MODE_NAME[$next_mode]} mode"; fi
+        [ -n "$HERDR_TID" ] && sum_add next "$nx" "$t_next" "$tip"
+    fi
 fi
-[ -n "$HERDR_TID" ] && sum_add burn "$bseg" "$t_burn" "$tip"
-fmt_secs "$until_next"; nx=$REPLY
-bseg="$bseg ${M_DIM[$next_mode]}$nx$R"
-[ -n "$HERDR_TID" ] && sum_add next "$nx" "mode-${MODE_NAME[$next_mode]}" "until ${MODE_NAME[$next_mode]} mode"
 wseg=""
 pv=${rel:-$b_mult}                                                       # no profile yet: old even-spend pace
 if [ -n "$pv" ]; then
@@ -586,7 +614,7 @@ if [ -n "$pv" ]; then
     wseg="$pc$REPLY×$R"
     [ -n "$HERDR_TID" ] && sum_add work "$wseg" "$t_work" "my pace vs my usual for these hours"
 fi
-seg=$bseg; [ -n "$wseg" ] && seg="$seg $wseg"
+seg=$bseg; [ -n "$wseg" ] && seg="${seg:+$seg }$wseg"
 km=${model_id#claude-}; km=${km%%[[]*}; km=${km%-[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]}   # opus-5-5
 if [ -n "$HERDR_TID" ]; then
     # inside Herdr the speed group splits: icon + spd× -> summary (tone = the colour hsl_spd_col chose), t/s [session] -> the line
@@ -598,15 +626,15 @@ if [ -n "$HERDR_TID" ]; then
         fi
     fi
 elif [ -n "$HSL_OK" ]; then
-    hsl_spd "$ACCT" "$spd_txt" "$km" "$tps_w"; [ -n "$REPLY" ] && seg="$seg $REPLY"
-elif [ -n "$spd_txt" ]; then seg="$seg ${E}[33m⚡$R$spd_txt"; fi
+    hsl_spd "$ACCT" "$spd_txt" "$km" "$tps_w"; [ -n "$REPLY" ] && seg="${seg:+$seg }$REPLY"
+elif [ -n "$spd_txt" ]; then seg="${seg:+$seg }${E}[33m⚡$R$spd_txt"; fi
 hsl_fb=""
 if [ -z "$five_pct$seven_pct" ] && [ -n "$HSL_OK" ]; then
     # no subscription limits in the payload: the load mode of the connection instead (no burn, no limit forecast)
     hk=$ACCT
     if hsl_seg "$hk" "$spd_txt" "$km" "$tps_w"; then seg=$REPLY; hsl_fb=1; [ -n "$HSL_USE" ] && seg="$seg ${E}[2m·$R $HSL_USE"; fi
 fi
-if [ -z "$HERDR_TID" ] || [ -n "$hsl_fb" ]; then segments+=("$seg")   # the fallback block stays in the line, also inside Herdr
+if [ -z "$HERDR_TID" ] || [ -n "$hsl_fb" ]; then [ -n "$seg" ] && segments+=("$seg")   # the fallback block stays in the line, also inside Herdr
 else [ -n "$spd_txt" ] && segments+=("$spd_txt"); fi
 [ -n "$hsl_fb" ] && SUM=()
 
