@@ -1,6 +1,6 @@
 // Profiles: which spaces a window shows. Pure functions, no Herdr imports, so they run under node
 // (ade/herdr/tests/profile-filter.test.mjs). The design is in docs/profiles.md; space-tree/main.js reads
-// `<appHome>/profile.name` and `~/.local/state/ai_env/herdr/profiles.json` and feeds them here.
+// `<appHome>/profile.name` and `~/.config/herdr-app/ai_env/profiles.json` and feeds them here.
 //
 // profiles.json = { "default": "<profile>", "spaces": { "<spaceId>": "<profile>" } }
 // owner(id) = spaces[id] ?? default. Spaces are core-wide, so every window lists all of them; a window

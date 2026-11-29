@@ -14,7 +14,7 @@ when recording began, as an unsent draft. It works for any agent in the pane (Cl
 |---|---|---|
 | Microphone | WSLg gives `PULSE_SERVER=unix:/mnt/wslg/PulseServer`; `ffmpeg -f pulse -i default` records. A real test peaked at -21 dB (quiet) | the recorder adds gain; levels are checked in the first spike |
 | CPU / RAM | 16 cores, 20 GB (about 10 GB free), no CUDA | `faster-whisper` on CPU is the first backend |
-| Python | 3.14; a `cp314` wheel of `ctranslate2` exists; `uv` is installed | a venv under `~/.local/state/ai_env/voice/` (not in the repo) |
+| Python | 3.14; a `cp314` wheel of `ctranslate2` exists; `uv` is installed | a venv under `~/.cache/voice/` (not in the repo) |
 | GPU | Intel Arc B390 on Windows; WSL has `/dev/dxg` but no Intel compute runtime and no `/dev/dri`; `faster-whisper` has no Intel backend | backend sits behind a fixed interface; GPU (OpenVINO, or whisper.cpp with SYCL/Vulkan, or the daemon on Windows) is a later phase, only if the CPU is too slow |
 | Hotkey | `keys.json` is key-down only (no hold / release); an action may be `<mod>.<command>`; a mod command exists only while a copy of the mod is shown | **toggle** (press to start, press to stop); the command is hosted by a mod that is always in the layout |
 | Focused terminal | mod API `focused().terminal` gives its address (null for a mod pane); no CLI prints it | the mod reads it when recording **starts** and passes it on, so the text goes where the owner was, even after a switch |
@@ -27,7 +27,7 @@ when recording began, as an unsent draft. It works for any agent in the pane (Cl
 hotkey ──► mod `voice` (command voice.toggle)
               │  focused().terminal ─┐
               ▼                      │
-        voice-ctl start|stop  ──► daemon (Python, venv under ~/.local/state/ai_env/voice/)
+        voice-ctl start|stop  ──► daemon (Python, venv under ~/.cache/voice/)
                                     ├─ ffmpeg -f pulse … -af volume  → rec/<time>.wav
                                     ├─ faster-whisper (model kept loaded; unloaded after idle)
                                     └─ result text ─► deliver(text, terminal)   (S1 decides how)
@@ -36,7 +36,7 @@ mod `voice` ──► shared("voice.state") = idle | recording | transcribing �
 
 - **Mod `voice`** (new, `mods/voice/`): commands `voice.toggle`, `voice.cancel`; a small block in the status row with the state (a red dot while recording, a spinner
   while transcribing). It owns the shared key `voice.state` (single writer). It reads no files in `render()`; state comes from a short poll of the daemon, skipped while `checking()`.
-- **Daemon** (`voice/voice_daemon.py`, stdlib + `faster-whisper`): started on demand by `voice-ctl`, listens on a Unix socket under `~/.local/state/ai_env/voice/` (mode 0600).
+- **Daemon** (`voice/voice_daemon.py`, stdlib + `faster-whisper`): started on demand by `voice-ctl`, listens on a Unix socket under `~/.cache/voice/` (mode 0600).
   Records with `ffmpeg`, stops on `stop`, on `cancel`, or after 120 s. The audio file is deleted right after transcription; transcripts are never logged. The model is unloaded after N idle minutes.
 - **Backend interface**: `transcribe(wav_path, language, glossary) -> text`. First implementation `faster-whisper` on CPU; a GPU backend replaces only this function.
 - **Layout**: one block for the indicator, placed by editing `layouts/my-main.json` (the owner sees the diff). Never `layout.set`.
@@ -52,8 +52,8 @@ mod `voice` ──► shared("voice.state") = idle | recording | transcribing �
 
 ### Privacy
 
-Audio and text never leave the computer (no network calls except the one-time model download). Recordings live only until transcription ends. The model cache and venv are runtime data
-under `~/.local/state/ai_env/voice/`, never in the repo.
+Audio and text never leave the computer (no network calls except the one-time model download). Recordings live only until transcription ends. The model cache and venv are a cache
+under `~/.cache/voice/` (re-created on demand, not part of the `herdr-app` archive), never in the repo.
 
 ## Phases
 

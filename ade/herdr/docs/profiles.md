@@ -19,23 +19,23 @@ Cross-area: the left panel (`space-tree`), keys, the dock, the launcher scripts,
 
 ## Launchers (built, outside the repo for now)
 
-Profiles (owner, 2026-11-26): the **main** profile (the current window and home `~/.config/herdr-app`, all existing spaces and groups) and further profiles (new homes `~/.config/herdr-app-<profile>`,
-start empty; the owner recreates spaces and groups there by hand). Their names, colours and labels are the owner's own and live in the local profile table, not in the repo ([Profile table](#profile-table)).
-These bash scripts in `~/workspace` are the first, WSL-only version (superseded by `herdr_profile.py`, below): `herdr-profile.sh <profile>` holds the logic and `herdr-launch-<profile>.sh` are one-line wrappers;
+Profiles (owner, 2026-11-26): the **main** profile (the current window and home `~/.config/herdr-app`, all existing spaces and groups) and further profiles (new homes `~/.config/herdr-app/ai_env/profiles/<profile>`,
+start empty; the owner recreates spaces and groups there by hand). Their names, colours and labels are the owner's own and live on disk as marks in the homes, not in the repo ([Profiles on disk](#profiles-on-disk)).
+These bash scripts in `~/workspace` are the first, WSL-only version (superseded by `herdr_profile.py`, below): `herdr-launch-<profile>.sh` are one-line wrappers;
 all go through the owner's `launch.sh herdr` (scale, proxy, Wayland). `herdr-launch.sh` (no profile) stays as it was.
 
-- Every start writes `<home>/profile.name` and `<home>/profile.color` (the mods read them).
-- A non-main profile on every start runs `herdr_sync.py deploy` for its home (mods and layout from the repo); on the first start it writes `shared.json` `{"layout": "my-main"}`, copies `keys.json` and `settings.json`
-  from the main home and sets the theme (the profile's `theme` from the table, none = unchanged; `HERDR_PROFILE_THEME` overrides). `.seeded` marks it done.
+- `new` writes `<home>/profile.name`, `profile.color` and `profile.label`; every `launch` rewrites `profile.name` (the mods read them).
+- A non-main profile on every start runs `herdr_sync.py deploy` for its home (mods and layout from the repo); `new` (or the first start of a home never seeded) writes `shared.json` `{"layout": "my-main"}`, copies `keys.json` and `settings.json`
+  from the main home and sets the theme (`--theme`, none = unchanged). `.seeded` marks it done.
 - `HERDR_PROFILE` selects the launcher log (`/tmp/herdr-launch-<profile>.log`, one line in `apps.d/herdr.conf`).
 - Not verified: the non-main homes were only dry-run (seeded, nothing started); `personal` from the spike was started and closed and its home removed.
 
 ## Design: a window shows only the spaces of its profile
 
 ```
-home/profile.name            "<profile name>"                              written by the launcher; absent = profiles off (today's behaviour)
-home/profile.color           "#rrggbb"                                     written by the launcher next to profile.name; read by the mods for the window tint
-~/.local/state/ai_env/herdr/profiles.json
+home/profile.name            "<profile name>"                              written by `herdr_profile.py`; absent = profiles off (today's behaviour)
+home/profile.color           "#rrggbb"                                     written by `herdr_profile.py new` next to profile.name; read by the mods for the window tint
+~/.config/herdr-app/ai_env/profiles.json
                              { "default": "<main profile>", "spaces": { <spaceId>: <profile> } }
 space-tree                   mine = spaces().filter(owner(id) === thisProfile)   used for every list, group, count and drop
 ```
@@ -56,53 +56,53 @@ space-tree                   mine = spaces().filter(owner(id) === thisProfile)  
 - **Opening a profile from inside Herdr** (phase 2): a `space-tree` command that starts the profile's launcher with `setsid` (a mod `exec` is capped at 10 min, the launched window outlives it) and a menu entry per profile.
   The launcher path would be read from `profiles.json` (`"launchers": {"work-b": "~/workspace/herdr-launch-work-b.sh"}`), not hard-coded.
 
-## Profile table
+## Profiles on disk
 
 Status: **built** (the launcher, icons and the window tint).
 
-Profile names, colours, icon labels and themes are the owner's own data and are **not in this repo**. They live in a local JSON file:
-`$HERDR_PROFILES_CONFIG` if set, else `~/.config/ai_env/herdr-profiles.json` (resolved once in `Config.from_env()` and passed down). `profiles.example.json` next to `herdr_profile.py` is the neutral template
-(`main`, `work-a`, `work-b`); without the file every command stops with an error naming the path to copy it to.
+Profile names, colours and icon labels are the owner's own data and are **not in this repo**, and there is no table of them: the profiles are the folders on disk, marked by files in them.
+Everything this component keeps on a machine lives under **one root**, `ROOT = ~/.config/herdr-app/ai_env/` (inside the main Herdr home), so moving a machine is archiving that folder (owner, 2026-11-27).
 
-```json
-{"main": "main",
- "profiles": [
-   {"name": "main",   "label": "MN", "color": "#3b6fd4"},
-   {"name": "work-a", "label": "WA", "color": "#2f9e6b", "theme": "moss", "home": "herdr-app-work-a", "app_id": "herdr-app-work-a"}]}
+```
+~/.config/herdr-app/                main home = the main profile; HERDR_APP_ID herdr-app
+  profile.name  profile.color  profile.label
+  ai_env/                           ROOT
+    profiles/<name>/                home of a non-main profile; HERDR_APP_ID herdr-app-<name>
+      profile.color  profile.label  profile.name  [profile.stop_prompt]
+    profiles.json                   space owners (below)
+    compacted/  import-groups.json  exports/  backups/<time>/  icons/  desktop/  launch-<profile>.log
 ```
 
-| Key | Meaning | Default |
+| Mark (file in the home) | Meaning | Default |
 |---|---|---|
-| `main` | name of the main profile (owner of every existing space, `profiles.json` `default`) | the first entry |
-| `profiles[].name` | unique profile name (free text; the key in `profiles.json`) | required |
-| `profiles[].color` | `#rrggbb`; the icon tile and the window tint | required |
-| `profiles[].stop_prompt` | the checkpoint prompt the agents list's "Prepare to stop" button sends (any text, may span lines); written to `<home>/profile.stop_prompt`, removed when unset | optional (the mod has a default) |
-| `profiles[].label` | icon text | first two letters of the name, upper-case |
-| `profiles[].theme` | Herdr theme set on the first start | none (the main settings' theme stays) |
-| `profiles[].home` | folder under `~/.config` | `herdr-app-<name>`; the main profile **always** `herdr-app` |
-| `profiles[].app_id` | window application id (taskbar grouping, `.desktop` name) | the home folder name; the main profile always `herdr-app` |
+| `profile.color` | `#rrggbb`; the icon tile and the window tint. **Its presence makes the folder a profile** | required |
+| `profile.name` | the profile name (free text; the key in `profiles.json`). The main home's file is its only source; for a non-main home the folder name is the name and `launch` rewrites the file | main: required |
+| `profile.label` | icon text | first two letters of the name, upper-case |
+| `profile.stop_prompt` | the checkpoint prompt the agents list's "Prepare to stop" button sends (any text, may span lines); written by hand | optional (the mod has a default) |
 
-Validation (a `ProfileError`, exit status 1, the message names the value): at least one profile, unique `name` / `home` / `app_id`, `color` is `#rrggbb`, `main` names an entry, `home` / `app_id` have no path separators.
+`herdr_profile.py new NAME --color #rrggbb [--label XX] [--theme T] [--main]` creates a profile: it writes the marks and, for a non-main one, the home (mods, layout, `shared.json`, keys and settings from the main home, `--theme`). `--main` marks the existing main home instead.
+A **rename** is renaming the folder (the main profile: editing `profile.name`); the owners in `profiles.json` are edited by hand. A marked folder outside `ROOT/profiles/` and the main home is not a profile. Invalid marks, a missing main profile or two profiles with one name stop the tool (`ProfileError`, exit status 1, the message names the file); an unknown profile name exits with 2.
+`HERDR_PROFILE_STATE_DIR` replaces ROOT (tests).
 
-- **`<home>/profile.color`.** On every launch the tool writes one line, the profile's `#rrggbb`, next to `profile.name`. The mods read it (the same way they read `profile.name`).
+- **`<home>/profile.color`.** Written once by `new`. The mods read it (the same way they read `profile.name`).
 - **Window tint (built).** `space-tree` reads `<home>/profile.color`, mixes 24 % of it into the theme's `chrome` colour (`mods/space-tree/tint.js`, test `node tests/tint.test.mjs`, so it follows a theme change and light or dark) and publishes the result as shared `profile.tint` (one writer; a change only). `tab-bar` (the title row and its inactive tabs), `space-tree`, `agent-list` and `sidebar-chrome` (a clone of the shipped `workspace-chrome`, the brand row and the footer) paint with `shared("profile.tint") ?? t.chrome`, so the whole left panel and the title row carry the profile's colour in a dark shade; a window without `profile.color` looks as before. The layout's own `sidebar` background stays `chrome` (it is only visible in gaps). Nothing in the launcher depends on it.
-- **One palette inside, the profile only on the edges (owner, 2026-11-26).** The owner's profiles set no `theme`: every window uses the main home's theme, so the inner panels (terminals, panes, right panel, status bar) look the same in all profiles, and a profile differs only by the tint of the left panel and the title row. `profiles[].theme` stays supported for whoever wants a whole-window theme; an existing home keeps the theme its `settings.json` already has (the launcher sets it on the first start only), so dropping it means removing `theme` from that home's `settings.json`. The look itself is the repo's own theme `themes/ai-env.json` (deployed by `herdr_sync.py` like layouts), set as the root `theme` of `layouts/my-main.json`: `graphite` everywhere except `surface`, which is atom-one-dark's grey `#21252b`; `git-panel` and `file-panel` paint their card with `surface` and the dock column's frame is `surface`, so the right panel is grey and the terminals dark (owner 2026-11-26). The dock's terminal stays dark: a terminal always uses the theme's `background`. Herdr ignores `theme` and `colors` on nested layout nodes (tried 2026-11-26, live and after a layout rebuild), so a per-area look has to come from colors the mods choose. A window open while the theme file first lands keeps its old theme until `herdr-app do app.theme '{"name":"ai-env"}'` or a restart; a theme picked in Herdr's own menu overrides the layout's.
-- **Icons.** `icons/make_icons.py` reads the same table and draws one tile per profile and size (`<name>-<size>.png`) into `~/.local/state/ai_env/herdr/icons/` (`HERDR_PROFILE_STATE_DIR` / the same state dir as the launch logs); nothing is written into the repo.
-  `herdr_profile.py desktop` runs it on demand when an icon is missing or older than the table (needs Pillow, only for that step).
+- **One palette inside, the profile only on the edges (owner, 2026-11-26).** The owner's profiles set no `theme`: every window uses the main home's theme, so the inner panels (terminals, panes, right panel, status bar) look the same in all profiles, and a profile differs only by the tint of the left panel and the title row. `new --theme` stays supported for whoever wants a whole-window theme; an existing home keeps the theme its `settings.json` already has (it is set on the first start only), so dropping it means removing `theme` from that home's `settings.json`. The look itself is the repo's own theme `themes/ai-env.json` (deployed by `herdr_sync.py` like layouts), set as the root `theme` of `layouts/my-main.json`: `graphite` everywhere except `surface`, which is atom-one-dark's grey `#21252b`; `git-panel` and `file-panel` paint their card with `surface` and the dock column's frame is `surface`, so the right panel is grey and the terminals dark (owner 2026-11-26). The dock's terminal stays dark: a terminal always uses the theme's `background`. Herdr ignores `theme` and `colors` on nested layout nodes (tried 2026-11-26, live and after a layout rebuild), so a per-area look has to come from colors the mods choose. A window open while the theme file first lands keeps its old theme until `herdr-app do app.theme '{"name":"ai-env"}'` or a restart; a theme picked in Herdr's own menu overrides the layout's.
+- **Icons.** `icons/make_icons.py` reads the same profiles and draws one tile per profile and size (`<name>-<size>.png`) into `ROOT/icons/` (the same folder as the launch logs); nothing is written into the repo.
+  `herdr_profile.py desktop` runs it on demand when an icon is missing or older than a profile's marks (needs Pillow, only for that step).
 
 ## Platforms (WSL, Linux, macOS)
 
 | Part | WSL (verified) | Linux / macOS (not verified) |
 |---|---|---|
 | App home | `~/.config/herdr-app`, `$HERDR_APP_HOME` | Herdr's guide and `herdr.d.ts` give the same path on every platform (`appHome()`); macOS to be checked once |
-| Mods, filter, keys, `profiles.json` | JS in the mods; the file under `~/.local/state/ai_env/herdr/` (same convention as backups) | identical: nothing platform-specific; `window().platform` is not needed |
+| Mods, filter, keys, `profiles.json` | JS in the mods; the file under `~/.config/herdr-app/ai_env/` (ROOT, with the backups) | identical: nothing platform-specific; `window().platform` is not needed |
 | Launcher | the owner's local `launch.sh herdr` (WSLg scale, proxy, Wayland, `setsid`) is injected through `$HERDR_LAUNCHER` by the local scripts | **no `launch.sh`**: start `herdr-app` detached (`start_new_session=True`, which also works on macOS where `setsid` does not exist); binary from `PATH` or `$HERDR_APP_BIN` |
 | Window icon / taskbar | WSLg: root-owned `.desktop` + PNG, one per profile (phase 4) | Linux: a per-profile `.desktop` in `~/.local/share/applications` works without root (own app id); macOS: a tiny `.app` bundle per profile with its own icon (Dock icon; badge unverified) |
 | Pointer loss | seen | WSLg only |
 
-So the launcher is **one portable Python tool in this repo**, `herdr_profile.py` (stdlib, same style as `herdr_sync.py` / `herdr_transfer.py`): `launch <profile> [-- options]`, `list`, `status`.
+So the launcher is **one portable Python tool in this repo**, `herdr_profile.py` (stdlib, same style as `herdr_sync.py` / `herdr_transfer.py`): `new`, `launch <profile> [-- options]`, `list`, `status`, `deploy`, `desktop`.
 It does the seeding (calls `herdr_sync.py deploy` for the home, writes `profile.name`, the keys merge, first-start copies), then starts the app: `$HERDR_LAUNCHER` if set, else `$HERDR_APP_BIN`, else `herdr-app` from `PATH`. It has **no platform-specific code**; a wrapper (WSLg scale, proxy, Wayland) is injected by the caller through `$HERDR_LAUNCHER`.
-The profile table (names, homes, themes, colours, labels) is a local file read by the tool ([Profile table](#profile-table)). The owner's local scripts in `~/workspace` (`herdr-profile.sh` and one `herdr-launch-<profile>.sh` per profile) are the **WSL wrapping**: they set `HERDR_LAUNCHER` to the existing `launch.sh herdr` and call the tool. They stay local, outside the repo (owner's decision); on Linux or macOS the tool is called directly.
+The profiles (names, homes, colours, labels) are the folders and marks read by the tool ([Profiles on disk](#profiles-on-disk)). The owner's local scripts in `~/workspace` (one `herdr-launch-<profile>.sh` per profile) are the **WSL wrapping**: they set `HERDR_LAUNCHER` to the existing `launch.sh herdr` and call the tool. They stay local, outside the repo (owner's decision); on Linux or macOS the tool is called directly.
 
 ## Phases
 
@@ -114,7 +114,7 @@ The profile table (names, homes, themes, colours, labels) is a local file read b
 ## Decisions
 
 Taken (owner, 2026-11-26): several profiles (three at first); the default profile (owner of every existing space) is the **main** one and its home is the current one; no move command (spaces and groups are recreated by hand);
-ownership in one file shared by all homes (`profiles.json`); the portable launcher `herdr_profile.py` lives in this repo, the WSL wrapping stays in the owner's local scripts in `~/workspace`; themes are placeholders; names, colours and labels stay out of the repo, in a local profile table (owner, 2026-11-26).
+ownership in one file shared by all homes (`profiles.json`); the portable launcher `herdr_profile.py` lives in this repo, the WSL wrapping stays in the owner's local scripts in `~/workspace`; themes are placeholders; names, colours and labels stay out of the repo, as marks in the profile folders (owner, 2026-11-26; the table was replaced by the folders and every state file moved under one root, `~/.config/herdr-app/ai_env`, 2026-11-27).
 
 Open:
 1. ~~Agents list~~ — decided 2026-11-26: not hidden, sorted last (`agent-list`); the owner accepts the "N agents" counter staying general.
@@ -136,7 +136,7 @@ Open:
 - `startIds` = the ids at mod start (taken lazily from the first non-empty `spaces()`), so a space that already exists is never claimed, including an initial space a fresh home may create before the mod starts.
 - The foreign-active row is read-only (`other profile` + name); the rail shows one cell with a tooltip.
 - Window identity: `herdr_profile.py` passes `HERDR_APP_ID=<profile app id>` (`herdr-app` for the main profile, `herdr-app-<profile>` for the others) and `space-tree` sets the OS title `Herdr · <profile>` once it has read `profile.name`. A window started before the change keeps the old id until restarted.
-- `herdr_profile.py`: platform-neutral (`$HERDR_LAUNCHER`, `$HERDR_APP_BIN`, `herdr-app` on `PATH`); the main home is always `~/.config/herdr-app`; options for the app go after `--`
+- `herdr_profile.py`: platform-neutral (`$HERDR_LAUNCHER`, `$HERDR_APP_BIN`, `herdr-app` on `PATH`); the main home is always `~/.config/herdr-app`, the others `ROOT/profiles/<name>`; options for the app go after `--`
   (`herdr-launch-<profile>.sh -- --scale 2`); `launch` on a home whose window already runs only seeds, writes `profile.name` and the keys, and does not start a second window.
 - **Taking effect in a running window:** `space-tree` reads `profile.name` at start, so a window that was already open (the main one) needs its mod reloaded (save a mod file) or a restart after the first `launch <main profile>`.
 - `launch` merges 11 bindings (`alt-1..9`, `ctrl-shift-pagedown/up`) into `layout:my-main` of the home's `keys.json` (backup first); they point at the `space-tree` commands, which are deployed.

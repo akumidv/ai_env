@@ -46,7 +46,7 @@ class Config:
     app_home: Path
     home: Path
     repo: Path
-    state_dir: Path  # ~/.local/state/ai_env/herdr: exports/ and import-groups.json (the mod reads it from home())
+    state_dir: Path  # ~/.config/herdr-app/ai_env: exports/ and import-groups.json (the mod reads it from home())
     backups: Path
     stamp: str
     wait: float = 10.0  # seconds to wait for the mod to take import-groups.json
@@ -54,10 +54,10 @@ class Config:
     @classmethod
     def from_env(cls) -> "Config":
         home = Path.home()
-        backups = Path(os.environ.get("XDG_STATE_HOME") or home / ".local/state") / "ai_env/backups/herdr"
+        state_dir = herdr_sync.state_root(home)
         return cls(app_home=Path(os.environ.get("HERDR_APP_HOME") or home / ".config/herdr-app"), home=home,
-                   repo=Path(herdr_sync.__file__).resolve().parent, state_dir=home / ".local/state/ai_env/herdr",
-                   backups=backups, stamp=time.strftime("%Y%m%d-%H%M%S"))
+                   repo=Path(herdr_sync.__file__).resolve().parent, state_dir=state_dir,
+                   backups=state_dir / "backups", stamp=time.strftime("%Y%m%d-%H%M%S"))
 
 
 # ---- running programs (injectable: tests give a runner that records instead of executing)
@@ -643,7 +643,7 @@ def main(argv: Optional[Sequence[str]] = None, config: Optional[Config] = None, 
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="command", required=True)
     out = sub.add_parser("export", help="write a bundle of the setup")
-    out.add_argument("file", nargs="?", type=Path, help="default: ~/.local/state/ai_env/herdr/exports/herdr-<date>.tar.gz")
+    out.add_argument("file", nargs="?", type=Path, help="default: ~/.config/herdr-app/ai_env/exports/herdr-<date>.tar.gz")
     out.add_argument("--no-workspace", action="store_true", help="leave out groups, spaces, tabs and panes")
     out.add_argument("--allow-drift", action="store_true", help="export although the repo and the app home differ")
     inn = sub.add_parser("import", help="apply a bundle (a dry run unless --apply)")

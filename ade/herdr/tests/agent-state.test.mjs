@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 // The mod file is a plain `.js` module without a package.json next to it: load a `.mjs` copy.
 const dir = mkdtempSync(join(tmpdir(), "agent-state-"));
 copyFileSync(join(dirname(fileURLToPath(import.meta.url)), "../mods/space-tree/agent-state.js"), join(dir, "agent-state.mjs"));
-const { CACHE_WARN_MS, CACHE_EXPIRED_MS, cacheLevel, trackSince, publishState, worstOf, quietAfterCompact, COMPACT_GRACE_MS } = await import(join(dir, "agent-state.mjs"));
+const { CACHE_WARN_MS, CACHE_EXPIRED_MS, cacheLevel, trackSince, publishState, worstOf, quietAfterCompact, COMPACT_GRACE_MS, headerState } = await import(join(dir, "agent-state.mjs"));
 
 const MIN = 60000;
 const agent = (address, status) => ({ address, status });
@@ -67,10 +67,22 @@ assert.equal(quietAfterCompact("idle", MARK + COMPACT_GRACE_MS + 1, MARK), false
 assert.equal(quietAfterCompact("working", MARK, MARK), false);
 assert.equal(quietAfterCompact("blocked", MARK, MARK), false, "a question is never hidden");
 assert.equal(quietAfterCompact("done", 0, undefined), false);
-const quiet = publishState({ t1: { s: "idle", at: MARK + 2000 }, t2: { s: "idle", at: 0 } }, [agent("t1", "done"), agent("t2", "done")], MARK + 90 * MIN, { t1: MARK });
-assert.deepEqual(quiet.t1, { status: "sleeping", since: MARK + 2000, cache: null });
+// The marker silences the chip only: a seen rest (idle) sleeps, an unseen reply (done) still waits, past 40 min too.
+const quiet = publishState(
+  { t1: { s: "idle", at: MARK + 2000 }, t2: { s: "idle", at: 0 }, t3: { s: "idle", at: MARK + 11000 }, t4: { s: "idle", at: MARK + 30 * MIN } },
+  [agent("t1", "idle"), agent("t2", "done"), agent("t3", "done"), agent("t4", "done")],
+  MARK + 90 * MIN,
+  { t1: MARK, t3: MARK, t4: MARK },
+);
+assert.deepEqual(quiet.t1, { status: "sleeping", since: MARK + 2000, cache: null }, "idle after the marker sleeps");
+assert.deepEqual(quiet.t3, { status: "done", since: MARK + 11000, cache: null }, "a reply after an auto-compact-like run waits, no chip");
+assert.deepEqual(quiet.t4, { status: "done", since: MARK + 30 * MIN, cache: "expired" }, "done well after the marker: the normal chip");
+assert.equal(publishState({ t3: { s: "idle", at: MARK + 11000 } }, [agent("t3", "done")], MARK + 11000 + CACHE_WARN_MS, { t3: MARK }).t3.cache, null, "no chip past 40 min");
+assert.equal(publishState({ t3: { s: "idle", at: MARK + 11000 } }, [agent("t3", "working")], MARK + 90 * MIN, { t3: MARK }).t3.status, "working", "work is never hidden");
+assert.equal(publishState({ t3: { s: "blocked", at: MARK + 11000 } }, [agent("t3", "blocked")], MARK + 90 * MIN, { t3: MARK }).t3.cache, "expired", "a question keeps its chip");
 assert.equal(worstOf([quiet.t1, { status: "sleeping", since: 0, cache: null }]).status, "sleeping", "all asleep: the aggregate sleeps");
 assert.equal(worstOf([quiet.t1, { status: "idle", since: 0, cache: null }]).status, "idle", "one awake agent wakes the aggregate");
+assert.equal(worstOf([quiet.t1, quiet.t3]).status, "done", "an unseen reply leads over a sleeper");
 assert.equal(quiet.t2.status, "done", "no marker, no change");
 assert.equal(quiet.t2.cache, "expired");
 
@@ -81,6 +93,13 @@ assert.deepEqual(worstOf([st("idle"), st("working"), st("done"), st("blocked")])
 assert.deepEqual(worstOf([st("idle"), st("working")]), st("working"));
 assert.deepEqual(worstOf([st("blocked"), st("idle", 5, "warn")]), st("blocked", 5, "warn"), "chip of another agent is kept");
 assert.deepEqual(worstOf([st("idle", 5, "warn"), st("done", 9, "expired"), st("idle", 2, "expired")]), st("done", 2, "expired"));
+
+// A machine / group / Ungrouped header shows its aggregate only while folded; expanded, its spaces show their own.
+const busy = worstOf([st("idle"), st("working")]);
+assert.deepEqual(headerState(busy, true), st("working"), "a folded header shows the aggregate");
+assert.equal(headerState(busy, false), null, "an expanded header shows no mark");
+assert.equal(headerState(worstOf([st("blocked", 3, "expired")]), false), null, "not even an ask or a cache chip");
+assert.equal(headerState(worstOf([]), true), null, "a folded header with no agents shows nothing");
 
 // Mods cannot import each other: tab-bar keeps a verbatim copy of space-tree's agent state marks block.
 const mods = join(dirname(fileURLToPath(import.meta.url)), "../mods");

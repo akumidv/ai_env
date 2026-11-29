@@ -4,7 +4,7 @@
 Every run uses a temp HOME and a fake `herdr-app` shell script (HERDR_APP_BIN, also first on PATH so that
 herdr_sync.py's `check` step finds a stub): `status` exits 1 until the fake window has started, the fake window
 writes its environment and arguments into the app home. herdr_sync.py runs for real against the temp home.
-The real GUI and the live homes are never touched. The profile table is a temp file (HERDR_PROFILES_CONFIG) with neutral names.
+The real GUI and the live homes are never touched. The profiles are folders in the temp HOME with neutral names.
 """
 import json
 import os
@@ -29,14 +29,10 @@ env > "$HERDR_APP_HOME/.fake-window.env"
 echo "$@" > "$HERDR_APP_HOME/.fake-window.args"
 touch "$HERDR_APP_HOME/.fake-running"
 """
-PROFILE_TABLE = {"profiles": [
-    {"name": "main", "label": "MN", "color": "#3b6fd4"},
-    {"name": "work-a", "label": "WA", "color": "#2f9e6b", "theme": "moss", "stop_prompt": "Write a handoff note.\nThen stop."},
-    {"name": "work-b", "color": "#7a5ad6", "theme": "ink"},
-]}
 DEFAULT_KEYS = {"global": {**{f"alt-{n}": f"space.select:{n}" for n in range(1, 10)}, "alt-h": "pane.go:left",
                            "ctrl-shift-pagedown": "space.next", "ctrl-shift-pageup": "space.prev"},
                 "terminal": {"ctrl-shift-c": "terminal.copy"}}
+MARKS = ("profile.name", "profile.color", "profile.label")
 
 
 class ProfileCase(unittest.TestCase):
@@ -45,24 +41,24 @@ class ProfileCase(unittest.TestCase):
         self.addCleanup(lambda: __import__("shutil").rmtree(self.tmp, ignore_errors=True))
         self.home = self.tmp / "home"
         self.main = self.home / ".config/herdr-app"
-        self.state = self.home / ".local/state/ai_env/herdr"
-        self.backups = self.home / ".local/state/ai_env/backups/herdr"
+        self.state = self.main / "ai_env"
+        self.backups = self.state / "backups"
         self.main.mkdir(parents=True)
+        (self.main / "profile.name").write_text("main\n")
+        (self.main / "profile.color").write_text("#3b6fd4\n")
+        (self.main / "profile.label").write_text("MN\n")
         self.bin = self.tmp / "bin"
         self.bin.mkdir()
         self.fake = self.bin / "herdr-app"
         self.fake.write_text(FAKE_APP)
         self.fake.chmod(0o755)
-        self.table = self.tmp / "herdr-profiles.json"
-        self.table.write_text(json.dumps(PROFILE_TABLE))
-        self.env = {"HOME": str(self.home), "PATH": f"{self.bin}{os.pathsep}{os.defpath}", "HERDR_APP_BIN": str(self.fake),
-                    "HERDR_PROFILES_CONFIG": str(self.table)}
+        self.env = {"HOME": str(self.home), "PATH": f"{self.bin}{os.pathsep}{os.defpath}", "HERDR_APP_BIN": str(self.fake)}
 
     def home_of(self, profile: str) -> Path:
-        return self.home / ".config" / ("herdr-app" if profile == "main" else f"herdr-app-{profile}")
+        return self.main if profile == "main" else self.state / "profiles" / profile
 
     def config(self, **env):
-        """The parsed Config (profile table included), read through Config.from_env() with the test environment."""
+        """The Config read through Config.from_env() with the test environment."""
         saved = dict(os.environ)
         os.environ.clear()
         os.environ.update({**self.env, **env})
@@ -75,6 +71,17 @@ class ProfileCase(unittest.TestCase):
     def run_tool(self, *args, **env):
         full = {**self.env, **env}
         return subprocess.run([sys.executable, str(TOOL), *args], capture_output=True, text=True, env=full, timeout=120)
+
+    def new(self, name, *args, **env):
+        res = self.run_tool("new", name, "--color", "#2f9e6b", *args, **env)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        return res
+
+    def make_profiles(self):
+        """work-a (label WA, theme moss) and work-b (default label, theme ink) next to main."""
+        self.new("work-a", "--label", "WA", "--theme", "moss")
+        res = self.run_tool("new", "work-b", "--color", "#7a5ad6", "--theme", "ink")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
 
     def launch(self, profile, *args, **env):
         res = self.run_tool("launch", profile, *args, **env)
@@ -104,10 +111,10 @@ class ProfileCase(unittest.TestCase):
 
 
 class SeedingTest(ProfileCase):
-    def test_first_start_seeds_home_from_main(self):
+    def test_new_seeds_the_home_from_main_and_starts_nothing(self):
         self.write_main("keys.json", DEFAULT_KEYS)
         self.write_main("settings.json", {"zoom": 1.25, "theme": "dusk"})
-        res = self.launch("work-a")
+        self.new("work-a", "--label", "WA", "--theme", "moss")
         home = self.home_of("work-a")
         self.assertEqual(self.read(home / "shared.json"), {"layout": "my-main"})
         self.assertEqual(self.read(home / "settings.json"), {"zoom": 1.25, "theme": "moss"})
@@ -116,38 +123,37 @@ class SeedingTest(ProfileCase):
         self.assertTrue((home / "layouts/my-main.json").is_file())
         self.assertEqual((home / "profile.name").read_text(), "work-a\n")
         self.assertEqual((home / "profile.color").read_text(), "#2f9e6b\n")
-        self.assertEqual((home / "profile.stop_prompt").read_text(), "Write a handoff note.\nThen stop.\n")
+        self.assertEqual((home / "profile.label").read_text(), "WA\n")
         self.assertIn("alt-1", self.read(home / "keys.json")["global"])
-        self.assertIn("started pid", res.stdout)
+        self.assertFalse((home / ".fake-running").exists())
 
-    def test_stop_prompt_file_is_removed_when_unset(self):
-        self.launch("work-b")
-        home = self.home_of("work-b")
-        self.assertFalse((home / "profile.stop_prompt").exists())
-        (home / "profile.stop_prompt").write_text("stale\n")
-        self.launch("work-b")
-        self.assertFalse((home / "profile.stop_prompt").exists())
-
-    def test_second_start_does_not_recopy(self):
+    def test_launch_after_new_does_not_recopy(self):
         self.write_main("keys.json", DEFAULT_KEYS)
         self.write_main("settings.json", {"zoom": 1.0})
-        self.launch("work-b")
+        self.new("work-b", "--theme", "ink")
         home = self.home_of("work-b")
         self.assertEqual(self.read(home / "settings.json"), {"zoom": 1.0, "theme": "ink"})
         (home / "settings.json").write_text('{"theme": "mine"}\n')
         shared = {"layout": "my-main", "space.groups": {}}
         (home / "shared.json").write_text(json.dumps(shared))
         self.write_main("settings.json", {"zoom": 2.0})
-        self.close_window(home)
-        self.launch("work-b")
+        res = self.launch("work-b")
+        self.assertIn("started pid", res.stdout)
         self.assertEqual(self.read(home / "settings.json"), {"theme": "mine"})
         self.assertEqual(self.read(home / "shared.json"), shared)
 
-    def test_theme_override_and_missing_main_files(self):
-        self.launch("work-b", HERDR_PROFILE_THEME="dusk")
+    def test_new_without_main_files_or_theme(self):
+        self.new("work-b")
         home = self.home_of("work-b")
-        self.assertEqual(self.read(home / "settings.json"), {"theme": "dusk"})
+        self.assertEqual(self.read(home / "settings.json"), {})
         self.assertFalse((home / "keys.json").exists())
+
+    def test_launch_names_the_window_after_a_renamed_folder(self):
+        self.new("work-a")
+        self.home_of("work-a").rename(self.home_of("work-c"))
+        self.assertEqual([p.name for p in self.config().profiles], ["main", "work-c"])
+        self.launch("work-c")
+        self.assertEqual((self.home_of("work-c") / "profile.name").read_text(), "work-c\n")
 
     def test_main_profile_is_not_seeded(self):
         self.write_main("settings.json", {"theme": "dusk"})
@@ -156,8 +162,7 @@ class SeedingTest(ProfileCase):
         self.assertFalse((self.main / ".seeded").exists())
         self.assertFalse((self.main / "mods").exists())
         self.assertEqual((self.main / "profile.name").read_text(), "main\n")
-        self.assertEqual((self.main / "profile.color").read_text(), "#3b6fd4\n")
-        self.assertFalse((self.home / ".config/herdr-app-main").exists())
+        self.assertFalse((self.state / "profiles/main").exists())
 
     def test_main_home_env_override_is_ignored(self):
         other = self.tmp / "elsewhere"
@@ -243,6 +248,7 @@ class KeysTest(ProfileCase):
 
 class StartTest(ProfileCase):
     def test_window_started_with_env_and_args(self):
+        self.make_profiles()
         self.launch("work-b", "--", "--backend", "x11")
         home = self.home_of("work-b")
         self.wait_for(home / ".fake-running")
@@ -252,18 +258,21 @@ class StartTest(ProfileCase):
         self.assertEqual(env["HERDR_APP_ID"], "herdr-app-work-b", "own application id: windows of a profile group apart")
         self.assertEqual((home / ".fake-window.args").read_text().split(), ["--backend", "x11"])
 
-    def test_deploy_reaches_every_existing_home(self):
-        self.launch("work-b")
+    def test_deploy_reaches_every_profile_home(self):
+        self.new("work-b")
         res = self.run_tool("deploy")
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assertIn("work-b: deployed", res.stdout)
-        self.assertIn("work-a: no home yet", res.stdout)
+        self.assertIn("main: deployed", res.stdout)
+        self.assertNotIn("work-a", res.stdout)
 
     def test_desktop_entries_and_icons_are_staged(self):
+        self.make_profiles()
         out = self.tmp / "desk"
         res = self.run_tool("desktop", "--out", str(out), "--exec", "/w/herdr-launch-{profile}.sh")
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         profiles = self.config().profiles
+        self.assertEqual(len(profiles), 3)
         for profile in profiles:
             entry = (out / "share/applications" / f"{profile.app_id}.desktop").read_text()
             self.assertIn(f"StartupWMClass={profile.app_id}", entry)
@@ -275,6 +284,7 @@ class StartTest(ProfileCase):
         self.assertEqual(len({p.app_id for p in profiles}), len(profiles), "one application id per profile")
 
     def test_desktop_draws_icons_into_the_state_dir_on_demand(self):
+        self.make_profiles()
         icons = self.state / "icons"
         self.assertFalse(icons.exists())
         self.assertEqual(self.run_tool("desktop", "--out", str(self.tmp / "desk")).returncode, 0)
@@ -285,25 +295,26 @@ class StartTest(ProfileCase):
         self.assertEqual({p.name: p.stat().st_mtime_ns for p in icons.iterdir()}, first, "up to date icons are not redrawn")
         self.assertEqual([p for p in HERE.parent.joinpath("icons").iterdir() if p.suffix == ".png"], [], "nothing lands in the repo")
 
-    def test_icons_follow_a_changed_table_and_a_state_dir_override(self):
+    def test_icons_follow_a_changed_mark_and_a_state_dir_override(self):
         other = self.tmp / "st"
+        self.new("work-a", "--label", "WA", HERDR_PROFILE_STATE_DIR=str(other))
         self.assertEqual(self.run_tool("desktop", "--out", str(self.tmp / "desk"), HERDR_PROFILE_STATE_DIR=str(other)).returncode, 0)
-        self.assertTrue((other / "icons/work-a-256.png").is_file())
-        before = (other / "icons/work-a-256.png").read_bytes()
-        self.table.write_text(json.dumps({"profiles": [{"name": "work-a", "label": "XY", "color": "#aa0000"}]}))
-        os.utime(other / "icons/work-a-256.png", (1, 1))  # older than the table
+        icon = other / "icons/work-a-256.png"
+        self.assertTrue(icon.is_file())
+        before = icon.read_bytes()
+        (other / "profiles/work-a/profile.label").write_text("XY\n")
+        os.utime(icon, (1, 1))  # older than the mark
         self.assertEqual(self.run_tool("desktop", "--out", str(self.tmp / "desk"), HERDR_PROFILE_STATE_DIR=str(other)).returncode, 0)
-        self.assertNotEqual((other / "icons/work-a-256.png").read_bytes(), before, "the newer table redraws the icons")
+        self.assertNotEqual(icon.read_bytes(), before, "a newer mark redraws the icons")
 
     def test_already_running_is_skipped(self):
+        self.new("work-b")
         home = self.home_of("work-b")
-        home.mkdir(parents=True)
         (home / ".fake-running").touch()
         res = self.launch("work-b")
         self.assertIn("already running", res.stdout)
         self.assertFalse((home / ".fake-window.env").exists())
         self.assertEqual((home / "profile.name").read_text(), "work-b\n")  # the other steps still ran
-        self.assertEqual((home / "profile.color").read_text(), "#7a5ad6\n")
 
     def test_launcher_wins_over_binary(self):
         wrapper = self.bin / "wrap.sh"
@@ -321,7 +332,7 @@ class StartTest(ProfileCase):
         self.wait_for(self.main / ".fake-running")
 
     def test_no_way_to_start_is_an_error(self):
-        env = {"HOME": str(self.home), "PATH": os.defpath, "HERDR_PROFILES_CONFIG": str(self.table)}
+        env = {"HOME": str(self.home), "PATH": os.defpath}
         res = subprocess.run([sys.executable, str(TOOL), "launch", "main"], capture_output=True, text=True, env=env)
         self.assertEqual(res.returncode, 1)
         self.assertIn("HERDR_LAUNCHER", res.stderr)
@@ -338,16 +349,19 @@ class DryRunAndCommandsTest(ProfileCase):
         self.write_main("keys.json", DEFAULT_KEYS)
         self.write_main("settings.json", {"zoom": 1.0})
         before = self.snapshot()
-        for profile in ("work-a", "main"):
-            res = self.launch(profile, "--dry-run", "--", "--x")
-            self.assertIn("would: start", res.stdout)
-            self.assertIn("--x", res.stdout)
+        res = self.run_tool("new", "work-a", "--color", "#2f9e6b", "--dry-run")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("would: deploy", res.stdout)
+        res = self.launch("main", "--dry-run", "--", "--x")
+        self.assertIn("would: start", res.stdout)
+        self.assertIn("--x", res.stdout)
         self.assertEqual(self.snapshot(), before)
         self.assertFalse(self.home_of("work-a").exists())
         self.assertFalse(self.state.exists())
 
     def test_dry_run_on_seeded_home_changes_nothing(self):
         self.write_main("keys.json", DEFAULT_KEYS)
+        self.new("work-b")
         self.launch("work-b")
         self.close_window(self.home_of("work-b"))
         before = self.snapshot()
@@ -355,15 +369,19 @@ class DryRunAndCommandsTest(ProfileCase):
         self.assertIn("would: start", res.stdout)
         self.assertEqual(self.snapshot(), before)
 
-    def test_unknown_profile(self):
+    def test_unknown_profile_names_the_known_ones_and_how_to_create(self):
+        self.make_profiles()
         res = self.run_tool("launch", "nope")
         self.assertEqual(res.returncode, 2)
         for name in ("main", "work-a", "work-b"):
             self.assertIn(name, res.stderr)
         self.assertIn("'nope'", res.stderr)
-        self.assertFalse(self.state.exists())
+        self.assertIn("new NAME", res.stderr)
+        self.assertFalse((self.state / "profiles.json").exists())
+        self.assertFalse(self.home_of("nope").exists())
 
     def test_list_and_status(self):
+        self.make_profiles()
         (self.main / ".fake-running").touch()
         res = self.run_tool("list")
         self.assertEqual(res.returncode, 0, res.stderr)
@@ -377,96 +395,104 @@ class DryRunAndCommandsTest(ProfileCase):
         self.assertIn("color: #3b6fd4 (label MN", res.stdout)
         self.assertEqual(self.run_tool("status", "nope").returncode, 2)
 
+    def test_no_profiles_at_all_lists_nothing(self):
+        for mark in MARKS:
+            (self.main / mark).unlink()
+        res = self.run_tool("list")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(len(res.stdout.splitlines()), 1, "only the header")
 
-class ProfileTableTest(ProfileCase):
-    def parse(self, data):
-        self.table.write_text(json.dumps(data))
-        return self.config().profiles
 
-    def test_defaults_main_is_first_and_keeps_the_app_home(self):
+class ProfilesOnDiskTest(ProfileCase):
+    def test_main_comes_first_with_the_app_home_and_the_rest_by_folder(self):
+        self.make_profiles()
         main, work_a, work_b = self.config().profiles
-        self.assertEqual((main.name, main.home_name, main.app_id, main.is_main), ("main", "herdr-app", "herdr-app", True))
-        self.assertEqual((work_a.home_name, work_a.app_id, work_a.theme, work_a.label), ("herdr-app-work-a", "herdr-app-work-a", "moss", "WA"))
+        self.assertEqual((main.name, main.app_id, main.is_main), ("main", "herdr-app", True))
+        self.assertEqual(self.config().app_home(main), self.main)
+        self.assertEqual(self.config().app_home(work_a), self.main / "ai_env/profiles/work-a")
+        self.assertEqual((work_a.name, work_a.app_id, work_a.label, work_a.color), ("work-a", "herdr-app-work-a", "WA", "#2f9e6b"))
         self.assertEqual((work_b.label, work_b.color, work_b.is_main), ("WO", "#7a5ad6", False), "label defaults to two upper-case letters")
-        self.assertIsNone(main.theme)
 
-    def test_main_names_a_later_profile_and_its_home_is_always_the_app_home(self):
-        profiles = self.parse({"main": "work-a", "profiles": [
-            {"name": "main", "color": "#111111"},
-            {"name": "work-a", "color": "#222222", "home": "ignored", "app_id": "ignored-too"}]})
-        by_name = {p.name: p for p in profiles}
-        self.assertTrue(by_name["work-a"].is_main)
-        self.assertEqual((by_name["work-a"].home_name, by_name["work-a"].app_id), ("herdr-app", "herdr-app"))
-        self.assertEqual(by_name["main"].home_name, "herdr-app-main")
+    def test_a_folder_without_a_colour_mark_is_not_a_profile(self):
+        (self.state / "profiles/backup").mkdir(parents=True)
+        (self.state / "profiles/notes").write_text("a file, not a home")
+        self.assertEqual([p.name for p in self.config().profiles], ["main"])
 
-    def test_explicit_home_app_id_and_colour_case(self):
-        profiles = self.parse({"profiles": [{"name": "m", "color": "#AbCdEf"},
-                                            {"name": "w", "color": "#000000", "home": "my-home", "app_id": "my-id"}]})
-        self.assertEqual((profiles[1].home_name, profiles[1].app_id), ("my-home", "my-id"))
-        self.assertEqual(profiles[0].color, "#abcdef")
+    def test_a_marked_folder_outside_the_profiles_dir_is_not_a_profile(self):
+        old = self.home / ".config/herdr-app-old"
+        old.mkdir()
+        (old / "profile.color").write_text("#2f9e6b\n")
+        self.assertEqual([p.name for p in self.config().profiles], ["main"])
 
-    def test_main_home_rule_in_a_launch(self):
-        self.table.write_text(json.dumps({"main": "work-a", "profiles": [
-            {"name": "main", "color": "#111111"}, {"name": "work-a", "color": "#222222"}]}))
-        self.launch("work-a")
-        self.assertEqual((self.main / "profile.name").read_text(), "work-a\n")
-        self.assertEqual(self.read(self.state / "profiles.json")["default"], "work-a")
-        self.assertFalse((self.home / ".config/herdr-app-work-a").exists())
+    def test_label_mark_is_optional(self):
+        (self.main / "profile.label").unlink()
+        self.assertEqual(self.config().main.label, "MA")
 
-    def test_invalid_tables_name_the_value(self):
-        good = {"name": "a", "color": "#123456"}
+    def test_invalid_marks_name_the_file(self):
+        (self.main / "profile.color").write_text("blue\n")
+        res = self.run_tool("list")
+        self.assertEqual(res.returncode, 1)
+        self.assertIn(str(self.main / "profile.color"), res.stderr)
+        self.assertIn("'blue'", res.stderr)
+
+    def test_main_home_without_a_name_is_an_error(self):
+        (self.main / "profile.name").unlink()
+        res = self.run_tool("list")
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("profile.name", res.stderr)
+
+    def test_two_homes_with_one_name_are_an_error(self):
+        self.new("work-a")
+        (self.main / "profile.name").write_text("work-a\n")
+        res = self.run_tool("list")
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("'work-a'", res.stderr)
+
+    def test_without_a_main_profile_launch_says_how_to_name_it(self):
+        for mark in MARKS:
+            (self.main / mark).unlink()
+        self.new("work-a")
+        res = self.run_tool("launch", "work-a")
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("no main profile", res.stderr)
+        self.assertIn("--main", res.stderr)
+
+
+class NewTest(ProfileCase):
+    def test_main_marks_the_existing_home_without_seeding(self):
+        for mark in MARKS:
+            (self.main / mark).unlink()
+        res = self.run_tool("new", "solo", "--main", "--color", "#ABCDEF")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual((self.main / "profile.name").read_text(), "solo\n")
+        self.assertEqual((self.main / "profile.color").read_text(), "#abcdef\n")
+        self.assertEqual((self.main / "profile.label").read_text(), "SO\n")
+        self.assertFalse((self.main / ".seeded").exists())
+        self.assertFalse((self.main / "mods").exists())
+        self.assertTrue(self.config().main.is_main)
+        self.launch("solo")
+        self.assertEqual(self.read(self.state / "profiles.json")["default"], "solo")
+
+    def test_refused_names_and_values_leave_the_disk_alone(self):
+        self.new("work-a")
+        before = self.snapshot()
         cases = {
-            "no profiles": ({"profiles": []}, "'profiles'"),
-            "profiles not a list": ({"profiles": {"a": 1}}, "'profiles'"),
-            "entry not an object": ({"profiles": ["a"]}, "'a'"),
-            "missing name": ({"profiles": [{"color": "#123456"}]}, "'name'"),
-            "missing colour": ({"profiles": [{"name": "a"}]}, "'color'"),
-            "bad colour": ({"profiles": [{"name": "a", "color": "blue"}]}, "'blue'"),
-            "short colour": ({"profiles": [{"name": "a", "color": "#123"}]}, "'#123'"),
-            "duplicate name": ({"profiles": [good, {**good, "home": "x"}]}, "name 'a'"),
-            "duplicate home": ({"profiles": [good, {"name": "b", "color": "#123456", "home": "herdr-app"}]}, "home_name 'herdr-app'"),
-            "duplicate app id": ({"profiles": [good, {"name": "b", "color": "#123456", "app_id": "herdr-app"}]}, "app_id 'herdr-app'"),
-            "unknown main": ({"main": "zzz", "profiles": [good]}, "'zzz'"),
-            "path in home": ({"profiles": [good, {"name": "b", "color": "#123456", "home": "../x"}]}, "'../x'"),
-            "theme not text": ({"profiles": [{**good, "theme": 3}]}, "'theme'"),
+            "name with a slash": (["../x"], "'../x'"),
+            "name with a space": (["my profile"], "'my profile'"),
+            "name starting with an underscore": (["_x"], "'_x'"),
+            "bad colour": (["fresh", "--color", "blue"], "'blue'"),
+            "short colour": (["fresh", "--color", "#123"], "'#123'"),
+            "taken name": (["work-a"], "exists already"),
+            "second main": (["fresh", "--main"], "main profile 'main' exists already"),
+            "theme on main": (["fresh", "--main", "--theme", "ink"], "--theme"),
         }
-        for label, (data, fragment) in cases.items():
+        for label, (args, fragment) in cases.items():
             with self.subTest(label):
-                self.table.write_text(json.dumps(data))
-                res = self.run_tool("list")
+                full = ["new", args[0], *(["--color", "#123456"] if "--color" not in args else []), *args[1:]]
+                res = self.run_tool(*full)
                 self.assertEqual(res.returncode, 1, res.stdout)
                 self.assertIn(fragment, res.stderr)
-
-    def test_invalid_json_and_non_object(self):
-        for text in ("{nope", "[]"):
-            self.table.write_text(text)
-            res = self.run_tool("list")
-            self.assertEqual(res.returncode, 1)
-            self.assertIn(str(self.table), res.stderr)
-
-    def test_missing_table_tells_where_to_copy_from(self):
-        self.table.unlink()
-        for command in (["list"], ["launch", "main"], ["desktop", "--out", str(self.tmp / "d")]):
-            res = self.run_tool(*command)
-            self.assertEqual(res.returncode, 1)
-            self.assertIn("profiles.example.json", res.stderr)
-            self.assertIn(str(self.table), res.stderr)
-        self.assertFalse(self.state.exists())
-
-    def test_default_path_is_under_the_home_config_dir(self):
-        default = self.home / ".config/ai_env/herdr-profiles.json"
-        default.parent.mkdir(parents=True)
-        default.write_text(json.dumps({"profiles": [{"name": "solo", "color": "#123456"}]}))
-        env = {k: v for k, v in self.env.items() if k != "HERDR_PROFILES_CONFIG"}
-        res = subprocess.run([sys.executable, str(TOOL), "list"], capture_output=True, text=True, env=env)
-        self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertIn("solo", res.stdout)
-
-    def test_example_file_is_valid_and_neutral(self):
-        example = HERE.parent / "profiles.example.json"
-        profiles = hp.parse_profiles(json.loads(example.read_text()), example)
-        self.assertEqual([p.name for p in profiles], ["main", "work-a", "work-b"])
-        self.assertTrue(profiles[0].is_main)
+        self.assertEqual(self.snapshot(), before)
 
 
 if __name__ == "__main__":

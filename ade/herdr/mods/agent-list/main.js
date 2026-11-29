@@ -2,17 +2,25 @@
 
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { agents, terminals, panes, focused, spaces, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout, hc, exec, home, appHome, readTextFile, checking } from "herdr";
+import { agents, terminals, panes, focused, spaces, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout, hc, exec, home, appHome, readTextFile, checking, notify, knownAgents } from "herdr";
 // profiles: agents of another profile's spaces sort last (docs/profiles.md).
 import { isForeign, foreignLast } from "./foreign.js";
 // "Prepare to stop" (checkpoint prompt, then /compact, in the working agents): docs/left-panel.md.
 import { DEFAULT_PROMPT, stopTargets, startItem, advance, summary } from "./stop.js";
+// Claude config variants (claude-personal): a tinted tile behind the icon (docs/left-panel.md).
+import { variantsByAddress, variantLook } from "./variant.js";
 
-// `<appHome>/profile.stop_prompt` = the profile's checkpoint prompt (the launcher writes it from herdr-profiles.json). The compact
+// `<appHome>/profile.stop_prompt` = the profile's checkpoint prompt (a file the owner writes by hand; absent = the default). The compact
 // markers are written by a PostCompact hook (README "Compact marker"), one file per terminal.
 const STOP_PROMPT_FILE = "/profile.stop_prompt";
-const COMPACTED_DIR = "/.local/state/ai_env/herdr/compacted/";
+// home()-relative: the main home is always herdr-app, a profile window's own appHome() is another folder.
+const COMPACTED_DIR = "/.config/herdr-app/ai_env/compacted/";
 const STOP_TICK = 2000;
+// Resume after a restart (docs/left-panel.md): sessions.py keeps a snapshot of the agents of this profile's terminals
+// and, on window start, resumes those whose terminal got a fresh shell from a restarted herdr-core.
+const SESSIONS = "/mods/agent-list/sessions.py";
+const SNAPSHOT_EVERY = 15000;
+const RESTORE_DELAY = 3000;
 const STOP_PHASE = { saving: "saving the checkpoint…", compacting: "compacting…", ready: "ready", skipped: "had stopped already" };
 
 function find(node, id) {
@@ -86,10 +94,13 @@ function duration(ms) {
   return h < 24 ? `${h}h` : `${Math.floor(h / 24)}d`;
 }
 
-// The agent's icon from the app's program table: a one-color glyph or a picture.
-function icon(p, size, color) {
+// The agent's icon from the app's program table: a one-color glyph or a picture. A Claude config variant
+// (`look` from variant.js) draws it smaller on the variant's tile.
+function icon(p, size, color, look) {
   if (!p?.icon) return null;
-  return p.tint ? svg(p.icon).size(size).flex_none().text_color(color) : image(p.icon).w(size).h(size).flex_none();
+  const glyph = (n) => p.tint ? svg(p.icon).size(n).flex_none().text_color(color) : image(p.icon).w(n).h(n).flex_none();
+  if (!look) return glyph(size);
+  return div().size(size + 2).flex_none().rounded(4).bg(look.tile).flex().items_center().justify_center().tooltip(look.name).child(glyph(size - 4));
 }
 
 export default class Agents extends View {
@@ -109,6 +120,64 @@ export default class Agents extends View {
     this.stopBusy = false; // sending the first prompts
     this.stopTicking = false;
     cx.timer.every(STOP_TICK, (cx) => this.stopTick(cx));
+    // Restore first, then snapshots: a snapshot taken before the restore would forget the agents to bring back.
+    this.sessionsReady = false;
+    this.snapshotBusy = false;
+    // programs.json entries (names, tiles) for the Claude config variants.
+    this.known = [];
+    if (!checking()) {
+      cx.spawn(async (cx) => { try { this.known = await knownAgents(); cx.notify(); } catch {} });
+      cx.timer.after(RESTORE_DELAY, (cx) => this.restoreSessions(cx));
+      cx.timer.every(SNAPSHOT_EVERY, (cx) => this.snapshotSessions(cx));
+    }
+  }
+
+  // ---- resume after a restart -------------------------------------------------
+
+  restoreSessions(cx) {
+    cx.spawn(async () => {
+      try {
+        const r = await exec("python3", [appHome() + SESSIONS, "restore", "--home", appHome()], { timeout: 120000 });
+        let report = null;
+        try { report = JSON.parse(r.stdout); } catch {}
+        const resumed = report?.resumed ?? [];
+        if (r.code !== 0 || !report) {
+          notify({ title: "Resume after restart failed", body: (r.stderr || r.stdout || `exit ${r.code}`).trim().slice(0, 300), level: "error" });
+        } else if (resumed.length) {
+          const failed = resumed.filter((x) => x.error);
+          const names = resumed.map((x) => `${x.where ?? x.terminal}${x.session ? "" : " (fresh)"}${x.error ? " ✗" : ""}`).join(", ");
+          notify({ title: `Resumed ${resumed.length} agent session${resumed.length > 1 ? "s" : ""}`, body: names, level: failed.length ? "warning" : "success", timeout: 15000 });
+        }
+      } catch (e) {
+        notify({ title: "Resume after restart failed", body: String(e?.message ?? e).slice(0, 300), level: "error" });
+      } finally {
+        this.sessionsReady = true;
+      }
+    });
+  }
+
+  snapshotSessions(cx) {
+    if (!this.sessionsReady || this.snapshotBusy) return;
+    this.snapshotBusy = true;
+    cx.spawn(async () => {
+      try {
+        const r = await exec("python3", [appHome() + SESSIONS, "snapshot", "--home", appHome()], { timeout: 60000 });
+        // The sessions' manual names, for the tab bar's reverse rename (docs/sessions.md "Reverse direction"), and their ids
+        // ({address: {app, id}}), for the tab bar's copy button.
+        let out = null;
+        try { out = JSON.parse(r.stdout); } catch {}
+        const names = out?.names ?? null;
+        const ids = out?.ids ?? null;
+        if (r.code === 0 && names && JSON.stringify(names) !== JSON.stringify(shared("session.names") ?? null))
+          setShared("session.names", names);
+        if (r.code === 0 && ids && JSON.stringify(ids) !== JSON.stringify(shared("session.ids") ?? null))
+          setShared("session.ids", ids);
+      } catch {
+        // the next tick tries again
+      } finally {
+        this.snapshotBusy = false;
+      }
+    });
   }
 
   // ---- prepare to stop --------------------------------------------------------
@@ -295,7 +364,7 @@ export default class Agents extends View {
   subRow(t, s, shown, compact) {
     const k = s.t;
     const st = kidStatus(k, this.listed);
-    const pic = icon(k.program, 14, t.foreground);
+    const pic = icon(k.program, 14, t.foreground, this.looks?.get(k.address));
     const on = k.address === shown;
     return h_flex()
       .id(`sub-${k.address}`)
@@ -332,6 +401,7 @@ export default class Agents extends View {
   render(cx) {
     const t = theme();
     if (props()?.sortMenu) return this.sortMenu(t);
+    this.looks = new Map([...variantsByAddress(terminals())].map(([address, value]) => [address, variantLook(value, this.known)]));
     const collapsed = narrow();
     const sort = sortOf();
     let list = agents();
@@ -416,7 +486,7 @@ export default class Agents extends View {
     }
 
     const row = (a, i, subs = []) => {
-      const pic = icon(a.program, 16, t.foreground);
+      const pic = icon(a.program, 16, t.foreground, this.looks?.get(a.address));
       const more = detail.get(a.address);
       // An agent on another machine (`vps/t7`) says which.
       const machine = a.address.includes("/") ? a.address.split("/")[0] : null;

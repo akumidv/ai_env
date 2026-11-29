@@ -3,14 +3,16 @@
 // account, the palette hint. Design: docs/central-window.md "Status bar". Pure logic in ./status.js.
 //
 // Files and exec run only from the 1 s tick (never from render), and only while the window is visible: git of the
-// active space on a space change and every 10 s, the limits summary on a change of the shown agent and every 15 s.
+// active space's working folder (working-folder.js, as Files and Changes show it) on a change of that folder and every 10 s,
+// the limits summary on a change of the shown agent and every 15 s.
 import { View, div, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { spaces, agents, theme, run, window, keys, shared, exec, readTextFile, checking } from "herdr";
+import { spaces, panes, agents, theme, run, window, keys, shared, exec, readTextFile, home, checking } from "herdr";
 import {
-  parseGitStatus, profileAgents, countAgents, nextAgent, AGENT_COLOR,
+  parseGitStatus, gitKey, profileAgents, countAgents, nextAgent, AGENT_COLOR,
   isClaude, limitsAgent, visibleSummary, segmentTip, toneKey, terminalFile, summaryFile,
 } from "./status.js";
+import { workingFolder } from "./working-folder.js";
 
 const TICK_MS = 1000;
 const GIT_EVERY_MS = 10000;
@@ -21,9 +23,6 @@ const parseJson = (text) => { try { return JSON.parse(text); } catch { return nu
 
 // `items` with a dim dot between each two.
 const withSeparators = (items, t) => items.flatMap((el, i) => (i ? [div().text_color(t.dim).child("·"), el] : [el]));
-
-// What identifies the active space's git: a change of any part asks git again at once.
-const gitKey = (space) => JSON.stringify([space.id, space.machine, space.folder]);
 
 export default class StatusBar extends View {
   init(_props, cx) {
@@ -45,8 +44,9 @@ export default class StatusBar extends View {
     const now = Date.now();
     const sp = spaces();
     const space = sp.find((s) => s.active);
-    const key = space ? gitKey(space) : null;
-    if (key !== (this.git?.key ?? null) || now - this.gitAt >= GIT_EVERY_MS) this.refreshGit(cx, space, key);
+    const loc = space ? workingFolder(space, panes(), home()) : null;
+    const key = loc ? gitKey(loc) : null;
+    if (key !== (this.git?.key ?? null) || now - this.gitAt >= GIT_EVERY_MS) this.refreshGit(cx, loc, key);
     const list = agents();
     const focused = list.find((a) => a.focused);
     if (focused && focused.address !== this.lastAgent) { this.lastAgent = focused.address; cx.notify(); }
@@ -62,15 +62,17 @@ export default class StatusBar extends View {
     return space && !space.machine ? agent.address : null;
   }
 
-  refreshGit(cx, space, key) {
+  refreshGit(cx, loc, key) {
     if (this.gitBusy) return;
     this.gitAt = Date.now();
-    if (!space) { this.git = { key, info: null }; return; }
+    if (!loc) { this.git = { key, info: null }; return; }
     this.gitBusy = true;
     cx.spawn(async (cx) => {
       let info = null;
       try {
-        const r = await exec("git", ["status", "--porcelain=v2", "--branch"], { cwd: space.folder || undefined, on: space.machine, timeout: GIT_TIMEOUT_MS });
+        // --no-optional-locks: a plain `git status` refreshes the index under .git/index.lock, and the timeout killing it on a
+        // slow machine left that lock behind (git commands in the repo then failed with "index.lock: File exists").
+        const r = await exec("git", ["--no-optional-locks", "status", "--porcelain=v2", "--branch"], { cwd: loc.cwd || undefined, on: loc.on, timeout: GIT_TIMEOUT_MS });
         info = r.code === 0 ? parseGitStatus(r.stdout) : null;
       } catch {
         info = this.git?.key === key ? this.git.info : null; // could not ask (machine away): keep what was shown
@@ -132,9 +134,11 @@ export default class StatusBar extends View {
     if (agent) run("agent.focus", { terminal: agent.address });
   }
 
-  gitBlock(t, space) {
-    const info = this.git?.key === gitKey(space) ? this.git.info : null;
-    const branch = info?.branch ?? space.branch; // before the first answer, or outside a repo: Herdr's own branch
+  // Hidden before git answers for the shown folder and outside a repo (space.branch is not a fallback: it is the
+  // branch of the space's first terminal, which W need not be).
+  gitBlock(t, loc) {
+    const info = this.git?.key === gitKey(loc) ? this.git.info : null;
+    const branch = info?.branch;
     if (!branch) return null;
     const link = (id, tip, action) => h_flex().id(id).gap(6).items_center().cursor_pointer().hover((s) => s.text_color(t.foreground)).tooltip(tip).on_click(action);
     return h_flex().gap(8).items_center()
@@ -187,7 +191,7 @@ export default class StatusBar extends View {
     const all = agents();
     const mine = profileAgents(all, shared("space.owned"));
     const label = (icon, text) => h_flex().gap(6).items_center().child(svg(`mods/workspace-chrome/${icon}.svg`).size(13)).child(text);
-    const git = space ? this.gitBlock(t, space) : null;
+    const git = space ? this.gitBlock(t, workingFolder(space, panes(), home())) : null;
     const limits = this.limitsBlock(t, all, sp);
     return h_flex().size_full().px(14).gap(16).items_center().bg(t.chrome).border_t(1).border_color(t.border).text_size(11.8).text_color(t.muted)
       .child(label(space?.machine ? "server" : "monitor", space?.machine ?? "This computer"))

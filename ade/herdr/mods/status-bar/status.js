@@ -19,6 +19,11 @@ export function parseGitStatus(text) {
   return branch ? { branch, ahead, behind, dirty } : null;
 }
 
+
+// What identifies the git the bar shows (the active space's working folder, working-folder.js): a change asks git again
+// at once.
+export const gitKey = (loc) => JSON.stringify([loc.cwd, loc.on]);
+
 // ---- Agents of this profile ----------------------------------------------------------------------
 
 // ---- Copied verbatim from mods/agent-list/foreign.js (mod folders cannot import each other; keep the

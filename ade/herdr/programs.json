@@ -1,0 +1,17 @@
+{
+  "programs": {
+    "qwen": {
+      "name": "Qwen Code",
+      "icon": "program-icons/qwen.svg",
+      "tint": true,
+      "tile": "#1c1d21",
+      "color": "#ffffff",
+      "match": [
+        "qwen-code"
+      ],
+      "run": [
+        "qwen"
+      ]
+    }
+  }
+}

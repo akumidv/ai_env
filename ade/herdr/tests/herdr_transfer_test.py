@@ -92,7 +92,7 @@ class TransferCase(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp(prefix="herdr-transfer-test-"))
         self.addCleanup(lambda: __import__("shutil").rmtree(self.tmp, ignore_errors=True))
         self.home, self.app, self.repo = self.tmp / "home", self.tmp / "app", self.tmp / "repo"
-        self.config = ht.Config(app_home=self.app, home=self.home, repo=self.repo, state_dir=self.home / ".local/state/ai_env/herdr",
+        self.config = ht.Config(app_home=self.app, home=self.home, repo=self.repo, state_dir=self.home / ".config/herdr-app/ai_env",
                                 backups=self.tmp / "backups", stamp="T1", wait=0.5)
         for folder in ("proj/sub", "other", "empty"):
             (self.home / folder).mkdir(parents=True)
@@ -123,7 +123,7 @@ class TransferCase(unittest.TestCase):
         # a stub `herdr-app` first on PATH: herdr_sync.py deploy runs `herdr-app check` for changed mods
         self.write(self.tmp / "bin/herdr-app", "#!/bin/sh\nexit 0\n")
         (self.tmp / "bin/herdr-app").chmod(0o755)
-        self.patch_env(PATH=f"{self.tmp / 'bin'}{os.pathsep}{os.environ['PATH']}", XDG_STATE_HOME=str(self.tmp / "state"))
+        self.patch_env(PATH=f"{self.tmp / 'bin'}{os.pathsep}{os.environ['PATH']}", HERDR_PROFILE_STATE_DIR=str(self.tmp / "state"))
         self.window = FakeWindow(
             self.home, groups_file=self.config.state_dir / ht.IMPORT_GROUPS,
             terminals={"t1": {"cwd": str(self.home / "proj/sub")}, "t2": {"cwd": str(self.home / "other"), "argv": ["claude", "resume"]}},

@@ -3,21 +3,27 @@
 
   python3 herdr_profile.py list                                 profiles, their homes, whether a window answers
   python3 herdr_profile.py status [PROFILE]                     what is set up for a profile (all when omitted)
-  python3 herdr_profile.py launch PROFILE [--dry-run] [-- ARGS] seed the home, then start the window (ARGS go to the app)
+  python3 herdr_profile.py new NAME --color #rrggbb [--label XX] [--theme T] [--main] [--dry-run]
+                                                                create a profile: its home, marks and (non-main) first-start seed
+  python3 herdr_profile.py launch PROFILE [--dry-run] [-- ARGS] deploy into the home, then start the window (ARGS go to the app)
 
-Profiles (names, colours, icon labels, themes) are not in the repo: they are read from a local JSON file,
-$HERDR_PROFILES_CONFIG or `~/.config/ai_env/herdr-profiles.json`; copy `profiles.example.json` there and edit it.
+The profiles are the folders on disk, nothing else. The main one is the main Herdr home `~/.config/herdr-app`; every
+other one is `<ROOT>/profiles/<name>`, where ROOT = `~/.config/herdr-app/ai_env` holds all state of this component (profiles.json,
+compacted/, exports/, backups/, icons/, launch logs), so a machine moves by archiving one folder. A folder is a profile when it
+holds `profile.color`; its name is the folder name (the main one's is in `profile.name`), its icon text is `profile.label`
+(default: first two letters of the name). Renaming a profile is renaming its folder.
 
-Design: docs/profiles.md. `launch` is idempotent; in order:
-  1. a non-main profile: create its home, `herdr_sync.py deploy` into it, `shared.json` {"layout": "my-main"} when missing;
-     on the first start only (marker `.seeded`) keys.json and settings.json (+ the profile's theme) are taken from the main home;
-  2. `<home>/profile.name` = the profile name and `<home>/profile.color` = its colour (the mods read both);
-  3. `~/.local/state/ai_env/herdr/profiles.json` is created when missing and never changed afterwards;
+Design: docs/profiles.md. `new` writes the marks and, for a non-main profile, seeds the home once: mods and layout from the repo,
+`shared.json` {"layout": "my-main"}, keys.json and settings.json taken from the main home (+ `--theme`), marker `.seeded`.
+`launch` is idempotent; in order:
+  1. a non-main profile: `herdr_sync.py deploy` into its home (and the seed, when the home was never seeded);
+  2. `<home>/profile.name` = the profile name (the mods read it);
+  3. `<ROOT>/profiles.json` is created when missing and never changed afterwards;
   4. the profile's keys are merged into `<home>/keys.json` (section `layout:my-main`, backup first; a missing file is left alone);
   5. the window is started detached unless one already answers for this home.
 
 Start command: $HERDR_LAUNCHER (shell-split; ARGS are appended) if set, else $HERDR_APP_BIN, else `herdr-app` from PATH.
-The child gets HERDR_APP_HOME=<home> and HERDR_PROFILE=<profile>. $HERDR_PROFILE_THEME overrides the profile's theme (first start).
+The child gets HERDR_APP_HOME=<home> and HERDR_PROFILE=<profile>.
 `--dry-run` prints every step and the command and changes nothing on disk.
 """
 import argparse
@@ -33,31 +39,34 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, Sequence
 
+import herdr_sync
+
 REPO = Path(__file__).resolve().parent
 LAYOUT = "my-main"
-MAIN_HOME_NAME = "herdr-app"  # Herdr's own app home folder; the main profile always uses it
-HOME_NAME_PREFIX = "herdr-app-"
-PROFILES_CONFIG_NAME = "herdr-profiles.json"
-PROFILES_EXAMPLE = REPO / "profiles.example.json"
+MAIN_HOME_NAME = "herdr-app"  # Herdr's own app home folder; the main profile always uses it, and its id
+APP_ID_PREFIX = "herdr-app-"  # the window id of the other profiles: a taskbar groups by it
+PROFILES_DIR = "profiles"  # under ROOT: the homes of the non-main profiles
 COLOR_PATTERN = re.compile(r"#[0-9a-fA-F]{6}")
+NAME_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
 KEYS_SECTION = f"layout:{LAYOUT}"
 SEEDED = ".seeded"
 PROFILE_NAME = "profile.name"
 PROFILE_COLOR = "profile.color"
-PROFILE_STOP_PROMPT = "profile.stop_prompt"
+PROFILE_LABEL = "profile.label"
 STATUS_TIMEOUT = 15  # seconds `herdr-app status` may take before the window counts as not running
 
 
 @dataclass(frozen=True)
 class Profile:
     name: str
-    home_name: str  # folder under ~/.config
-    theme: Optional[str]
-    app_id: str  # the window's application id (HERDR_APP_ID): a taskbar or dock groups windows by it
     label: str  # the icon text
     color: str  # "#rrggbb": the icon tile and the window tint
     is_main: bool  # the main profile keeps Herdr's own home and id, so an existing `herdr-app.desktop` still matches it
-    stop_prompt: Optional[str] = None  # the checkpoint prompt the "Prepare to stop" button sends (None: the mod's default)
+
+    @property
+    def app_id(self) -> str:
+        """HERDR_APP_ID: a taskbar or dock groups windows by it."""
+        return MAIN_HOME_NAME if self.is_main else APP_ID_PREFIX + self.name
 
 
 # Herdr's default bindings that count every space; a profiled window rebinds them to the space-tree commands.
@@ -73,40 +82,38 @@ class ProfileError(RuntimeError):
 
 
 class UnknownProfile(ProfileError):
-    """The requested profile is not in the table (exit status 2)."""
+    """The requested profile has no folder (exit status 2)."""
 
 
 @dataclass(frozen=True)
 class Config:
     """Everything the tool reads from the environment, resolved once at the entry point."""
-    home: Path        # the user's home; every profile home and state path derives from it
-    state_dir: Path   # profiles.json, the launch logs and the generated icons
-    profiles_config: Path  # the local profile table ($HERDR_PROFILES_CONFIG or ~/.config/ai_env/herdr-profiles.json)
-    profiles: tuple   # the Profile entries read from `profiles_config`, in file order
-    backups: Path
+    home: Path        # the user's home; the main home derives from it
+    state_dir: Path   # ROOT: profiles/, profiles.json, backups/, the launch logs and the generated icons
+    profiles: tuple   # the Profile entries found on disk, main first
     stamp: str
-    theme_override: Optional[str]
     launcher: Optional[str]
     app_bin: Optional[str]  # explicit herdr-app path ($HERDR_APP_BIN)
 
     @classmethod
     def from_env(cls) -> "Config":
-        """Reads the environment and the profile table; raises ProfileError when the table is missing or invalid."""
+        """Reads the environment and the profile folders; raises ProfileError when a profile's marks are invalid."""
         home = Path.home()
-        state_root = Path(os.environ.get("XDG_STATE_HOME") or home / ".local/state")
-        profiles_config = Path(os.environ.get("HERDR_PROFILES_CONFIG") or home / ".config/ai_env" / PROFILES_CONFIG_NAME)
-        return cls(home=home,
-                   state_dir=Path(os.environ.get("HERDR_PROFILE_STATE_DIR") or home / ".local/state/ai_env/herdr"),
-                   profiles_config=profiles_config, profiles=load_profiles(profiles_config),
-                   backups=state_root / "ai_env/backups/herdr", stamp=time.strftime("%Y%m%d-%H%M%S"),
-                   theme_override=os.environ.get("HERDR_PROFILE_THEME") or None,
+        state_dir = herdr_sync.state_root(home)
+        return cls(home=home, state_dir=state_dir, profiles=discover_profiles(home / ".config" / MAIN_HOME_NAME, state_dir / PROFILES_DIR),
+                   stamp=time.strftime("%Y%m%d-%H%M%S"),
                    launcher=os.environ.get("HERDR_LAUNCHER") or None, app_bin=os.environ.get("HERDR_APP_BIN") or None)
 
     def app_home(self, profile: Profile) -> Path:
-        return self.home / ".config" / profile.home_name
+        return self.main_home if profile.is_main else self.state_dir / PROFILES_DIR / profile.name
 
-    def theme(self, profile: Profile) -> Optional[str]:
-        return self.theme_override or profile.theme
+    @property
+    def main_home(self) -> Path:
+        return self.home / ".config" / MAIN_HOME_NAME
+
+    @property
+    def backups(self) -> Path:
+        return self.state_dir / "backups"
 
     @property
     def icons_dir(self) -> Path:
@@ -114,79 +121,49 @@ class Config:
 
     @property
     def main(self) -> Profile:
-        return next(profile for profile in self.profiles if profile.is_main)
+        for profile in self.profiles:
+            if profile.is_main:
+                return profile
+        raise ProfileError(f"no main profile: name it with `herdr_profile.py new NAME --main --color #rrggbb` (marks {self.main_home})")
 
     def find(self, name: str) -> Profile:
         for profile in self.profiles:
             if profile.name == name:
                 return profile
-        raise UnknownProfile(f"unknown profile {name!r}; known: {', '.join(p.name for p in self.profiles)}")
+        raise UnknownProfile(f"unknown profile {name!r}; known: {', '.join(p.name for p in self.profiles) or 'none'}; "
+                             f"create one with `herdr_profile.py new NAME --color #rrggbb`")
 
 
-# ---- the local profile table
+# ---- the profiles on disk
 
-def require_text(entry: dict, key: str, where: str, optional: bool = False) -> Optional[str]:
-    value = entry.get(key)
-    if value is None and optional:
+def read_mark(home: Path, filename: str) -> Optional[str]:
+    """The text of `<home>/<filename>`, stripped; None when the file is absent or empty."""
+    path = home / filename
+    return (path.read_text().strip() or None) if path.is_file() else None
+
+
+def read_profile(home: Path, is_main: bool) -> Optional[Profile]:
+    """The profile marked in `home` (None when it has no `profile.color`); raises ProfileError naming the bad mark."""
+    color = read_mark(home, PROFILE_COLOR)
+    if color is None:
         return None
-    if not isinstance(value, str) or not value.strip():
-        raise ProfileError(f"{where}: {key!r} must be a non-empty string, got {value!r}")
-    return value.strip()
-
-
-def require_folder_name(value: str, where: str, key: str) -> str:
-    if "/" in value or "\\" in value or value in (".", ".."):
-        raise ProfileError(f"{where}: {key!r} must be a plain folder or id name without path separators, got {value!r}")
-    return value
-
-
-def parse_profile(entry: object, index: int, is_main: bool) -> Profile:
-    where = f"profile #{index + 1}"
-    if not isinstance(entry, dict):
-        raise ProfileError(f"{where} must be a JSON object, got {entry!r}")
-    name = require_text(entry, "name", where)
-    where = f"profile {name!r}"
-    color = require_text(entry, "color", where)
     if not COLOR_PATTERN.fullmatch(color):
-        raise ProfileError(f"{where}: 'color' must look like #rrggbb, got {color!r}")
-    label = require_text(entry, "label", where, optional=True) or name[:2].upper()
-    home_name = MAIN_HOME_NAME if is_main else (require_text(entry, "home", where, optional=True) or HOME_NAME_PREFIX + name)
-    app_id = MAIN_HOME_NAME if is_main else (require_text(entry, "app_id", where, optional=True) or home_name)
-    return Profile(name=name, home_name=require_folder_name(home_name, where, "home"), theme=require_text(entry, "theme", where, optional=True),
-                   app_id=require_folder_name(app_id, where, "app_id"), label=label, color=color.lower(), is_main=is_main,
-                   stop_prompt=require_text(entry, "stop_prompt", where, optional=True))
+        raise ProfileError(f"{home / PROFILE_COLOR}: must look like #rrggbb, got {color!r}")
+    name = read_mark(home, PROFILE_NAME) if is_main else home.name
+    if name is None:
+        raise ProfileError(f"{home / PROFILE_NAME} is missing: it holds the main profile's name")
+    return Profile(name=name, label=read_mark(home, PROFILE_LABEL) or name[:2].upper(), color=color.lower(), is_main=is_main)
 
 
-def check_unique(profiles: Sequence[Profile], field: str) -> None:
-    seen: dict = {}
-    for profile in profiles:
-        value = getattr(profile, field)
-        if value in seen:
-            raise ProfileError(f"profiles {seen[value]!r} and {profile.name!r} share the same {field} {value!r}; each must be unique")
-        seen[value] = profile.name
-
-
-def parse_profiles(data: dict, source: Path) -> tuple:
-    """The Profile entries of a parsed table (see profiles.example.json); raises ProfileError naming the bad value."""
-    entries = data.get("profiles")
-    if not isinstance(entries, list) or not entries:
-        raise ProfileError(f"{source}: 'profiles' must be a non-empty list, got {entries!r}")
-    names = [entry.get("name") if isinstance(entry, dict) else None for entry in entries]
-    main_name = data.get("main", names[0])
-    if main_name not in names:
-        raise ProfileError(f"{source}: 'main' is {main_name!r}, not the name of any profile ({', '.join(map(repr, names))})")
-    profiles = tuple(parse_profile(entry, index, names[index] == main_name) for index, entry in enumerate(entries))
-    for field in ("name", "home_name", "app_id"):
-        check_unique(profiles, field)
+def discover_profiles(main_home: Path, profiles_dir: Path) -> tuple:
+    """Every marked home: the main one first, then the folders of `profiles_dir` by name."""
+    others = sorted(path for path in profiles_dir.glob("*") if path.is_dir())
+    profiles = tuple(profile for profile in (read_profile(main_home, True), *(read_profile(home, False) for home in others)) if profile)
+    names = [profile.name for profile in profiles]
+    for name in names:
+        if names.count(name) > 1:
+            raise ProfileError(f"two profile homes are named {name!r}: fix `{PROFILE_NAME}` of the main home or rename a folder")
     return profiles
-
-
-def load_profiles(path: Path) -> tuple:
-    """The profile table in `path`; a missing file tells the owner to copy the example."""
-    if not path.is_file():
-        raise ProfileError(f"no profile table at {path}: copy {PROFILES_EXAMPLE} there and edit the names, colours and labels "
-                           f"(or point HERDR_PROFILES_CONFIG at your own file)")
-    return parse_profiles(read_json_object(path), path)
 
 
 # ---- the app binary and the start command
@@ -242,22 +219,22 @@ def say(dry_run: bool, text: str) -> None:
     print(f"{'would: ' if dry_run else ''}{text}")
 
 
-# ---- the launch steps
+# ---- creating a profile
 
-def seed_settings(config: Config, profile: Profile) -> dict:
-    """The first-start settings: the main home's settings.json (or {}) plus the profile's theme."""
-    main_settings = config.app_home(config.main) / "settings.json"
+def seed_settings(config: Config, theme: Optional[str]) -> dict:
+    """The first-start settings: the main home's settings.json (or {}) plus the theme."""
+    main_settings = config.main_home / "settings.json"
     try:
         settings = read_json_object(main_settings) if main_settings.is_file() else {}
     except ProfileError:
         settings = {}
-    if config.theme(profile):
-        settings["theme"] = config.theme(profile)
+    if theme:
+        settings["theme"] = theme
     return settings
 
 
-def seed_home(config: Config, profile: Profile, dry_run: bool) -> None:
-    """Step 1: make a non-main home ready (mods, layout, shared.json, first-start copies)."""
+def seed_home(config: Config, profile: Profile, theme: Optional[str], dry_run: bool) -> None:
+    """Make a non-main home ready (mods, layout, shared.json); once (`.seeded`) copy keys and settings from the main home."""
     home = config.app_home(profile)
     say(dry_run, f"mkdir -p {home}")
     say(dry_run, f"deploy mods and layout into {home} (herdr_sync.py deploy)")
@@ -274,33 +251,50 @@ def seed_home(config: Config, profile: Profile, dry_run: bool) -> None:
             shared.write_text(json_text({"layout": LAYOUT}))
     if (home / SEEDED).exists():
         return
-    main_keys = config.app_home(config.main) / "keys.json"
+    main_keys = config.main_home / "keys.json"
     if main_keys.is_file():
         say(dry_run, f"first start: copy {main_keys} -> {home / 'keys.json'}")
         if not dry_run:
             shutil.copy2(main_keys, home / "keys.json")
-    say(dry_run, f"first start: write {home / 'settings.json'} (main settings, theme {config.theme(profile) or 'unchanged'})")
+    say(dry_run, f"first start: write {home / 'settings.json'} (main settings, theme {theme or 'unchanged'})")
     if not dry_run:
-        (home / "settings.json").write_text(json_text(seed_settings(config, profile)))
+        (home / "settings.json").write_text(json_text(seed_settings(config, theme)))
         (home / SEEDED).touch()
 
 
-def write_profile_marks(config: Config, profile: Profile, dry_run: bool) -> None:
-    """Step 2: `profile.name` and `profile.color`, one line each, and `profile.stop_prompt` (the whole prompt; the file
-    is removed when the profile has none); the mods read them."""
-    marks = [(PROFILE_NAME, profile.name), (PROFILE_COLOR, profile.color), (PROFILE_STOP_PROMPT, profile.stop_prompt)]
-    for filename, value in marks:
+def write_marks(config: Config, profile: Profile, filenames: Sequence[str], dry_run: bool) -> None:
+    """Write the named mark files (`profile.name`, `profile.color`, `profile.label`), one line each; the mods read them."""
+    values = {PROFILE_NAME: profile.name, PROFILE_COLOR: profile.color, PROFILE_LABEL: profile.label}
+    for filename in filenames:
         target = config.app_home(profile) / filename
-        if value is None:
-            say(dry_run, f"remove {target} (none set)")
-            if not dry_run:
-                target.unlink(missing_ok=True)
-            continue
-        say(dry_run, f"write {target}: {value if len(value) < 60 else value[:57] + '...'}")
+        say(dry_run, f"write {target}: {values[filename]}")
         if not dry_run:
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(value + "\n")
+            target.write_text(values[filename] + "\n")
 
+
+def create_profile(config: Config, name: str, color: str, label: Optional[str], theme: Optional[str], is_main: bool,
+                   dry_run: bool = False) -> int:
+    """`new`: write the marks of a profile and, unless it is the main one, seed its home; raises ProfileError on a bad or taken name."""
+    if not NAME_PATTERN.fullmatch(name):
+        raise ProfileError(f"profile name {name!r}: letters, digits, '-' and '_' only, starting with a letter or digit")
+    if not COLOR_PATTERN.fullmatch(color):
+        raise ProfileError(f"--color must look like #rrggbb, got {color!r}")
+    if is_main and theme:
+        raise ProfileError("--theme goes with a non-main profile: the main home keeps its own settings")
+    if is_main and any(p.is_main for p in config.profiles):
+        raise ProfileError(f"the main profile {config.main.name!r} exists already ({config.main_home})")
+    if any(p.name == name for p in config.profiles):
+        raise ProfileError(f"profile {name!r} exists already")
+    profile = Profile(name=name, label=label or name[:2].upper(), color=color.lower(), is_main=is_main)
+    write_marks(config, profile, (PROFILE_NAME, PROFILE_COLOR, PROFILE_LABEL), dry_run)
+    if not is_main:
+        seed_home(config, profile, theme, dry_run)
+    say(dry_run, f"profile {name!r} created; open it with `herdr_profile.py launch {name}`")
+    return 0
+
+
+# ---- the launch steps
 
 def ensure_profiles_file(config: Config, dry_run: bool) -> None:
     """Step 3: create profiles.json (dir 0700, file 0600) when missing; an existing file is never touched."""
@@ -366,8 +360,8 @@ def start_window(config: Config, profile: Profile, extra: Sequence[str], dry_run
 
 def launch(config: Config, profile: Profile, extra: Sequence[str] = (), dry_run: bool = False) -> int:
     if not profile.is_main:
-        seed_home(config, profile, dry_run)
-    write_profile_marks(config, profile, dry_run)
+        seed_home(config, profile, None, dry_run)
+    write_marks(config, profile, (PROFILE_NAME,), dry_run)
     ensure_profiles_file(config, dry_run)
     merge_keys(config, profile, dry_run)
     start_window(config, profile, extra, dry_run)
@@ -377,13 +371,10 @@ def launch(config: Config, profile: Profile, extra: Sequence[str] = (), dry_run:
 # ---- deploy
 
 def deploy_all(config: Config, dry_run: bool = False) -> int:
-    """Run herdr_sync.py deploy for every profile home that exists (each home keeps its own copy of the mods)."""
+    """Run herdr_sync.py deploy for every profile home (each home keeps its own copy of the mods)."""
     failed = 0
     for profile in config.profiles:
         home = config.app_home(profile)
-        if not home.is_dir():
-            print(f"{profile.name}: no home yet ({home}), skipped")
-            continue
         args = [sys.executable, str(REPO / "herdr_sync.py"), "deploy", *(["--dry-run"] if dry_run else [])]
         res = subprocess.run(args, capture_output=True, text=True, env={**os.environ, "HERDR_APP_HOME": str(home)})
         print(f"{profile.name}: {'deployed' if res.returncode == 0 else 'FAILED'} ({home})")
@@ -403,16 +394,21 @@ def icon_path(config: Config, profile: Profile, size: int) -> Path:
     return config.icons_dir / f"{profile.name}-{size}.png"
 
 
+def marks_time(config: Config) -> float:
+    """The newest change of any profile's colour or label mark."""
+    marks = [config.app_home(p) / name for p in config.profiles for name in (PROFILE_COLOR, PROFILE_LABEL)]
+    return max((mark.stat().st_mtime for mark in marks if mark.exists()), default=0.0)
+
+
 def ensure_icons(config: Config) -> None:
-    """Draw the icons into the state dir (never the repo) when one is missing or older than the profile table."""
-    table_time = config.profiles_config.stat().st_mtime
-    current = all(icon_path(config, p, size).is_file() and icon_path(config, p, size).stat().st_mtime >= table_time
+    """Draw the icons into the state dir (never the repo) when one is missing or older than the profiles' marks."""
+    marks_changed = marks_time(config)
+    current = all(icon_path(config, p, size).is_file() and icon_path(config, p, size).stat().st_mtime >= marks_changed
                   for p in config.profiles for size in ICON_SIZES)
     if current:
         return
     res = subprocess.run([sys.executable, str(MAKE_ICONS)], capture_output=True, text=True,
-                         env={**os.environ, "HERDR_PROFILES_CONFIG": str(config.profiles_config),
-                              "HERDR_PROFILE_STATE_DIR": str(config.state_dir)})
+                         env={**os.environ, "HERDR_PROFILE_STATE_DIR": str(config.state_dir)})
     if res.returncode != 0:
         raise ProfileError(f"drawing the icons failed (exit {res.returncode}; icons/make_icons.py needs Pillow):\n{res.stdout}{res.stderr}")
 
@@ -453,25 +449,22 @@ def yes_no(flag: bool) -> str:
 
 
 def list_profiles(config: Config) -> int:
-    print(f"{'profile':<18}{'home':<52}{'exists':<8}running")
+    print(f"{'profile':<18}{'home':<52}{'running'}")
     for profile in config.profiles:
-        home = config.app_home(profile)
-        print(f"{profile.name:<18}{str(home):<52}{yes_no(home.is_dir()):<8}{yes_no(home.is_dir() and window_running(config, profile))}")
+        print(f"{profile.name:<18}{str(config.app_home(profile)):<52}{yes_no(window_running(config, profile))}")
     return 0
 
 
 def show_status(config: Config, names: Sequence[str]) -> int:
     for profile in [config.find(n) for n in names] if names else config.profiles:
         home = config.app_home(profile)
-        written = (home / PROFILE_NAME).read_text().strip() if (home / PROFILE_NAME).is_file() else "(missing)"
-        written_color = (home / PROFILE_COLOR).read_text().strip() if (home / PROFILE_COLOR).is_file() else "(missing)"
         keys_file = home / "keys.json"
         keys = ("no keys.json" if not keys_file.is_file()
                 else "up to date" if not keys_additions(read_json_object(keys_file)) else "bindings to add")
-        print(f"{profile.name}{' (main)' if profile.is_main else ''}\n  home: {home} (exists: {yes_no(home.is_dir())})\n"
-              f"  theme: {config.theme(profile) or 'unchanged'}   seeded: {yes_no((home / SEEDED).exists())}   "
-              f"profile.name: {written}\n  color: {profile.color} (label {profile.label}, profile.color: {written_color})\n  keys section {KEYS_SECTION}: {keys}\n"
-              f"  window running: {yes_no(home.is_dir() and window_running(config, profile))}")
+        print(f"{profile.name}{' (main)' if profile.is_main else ''}\n  home: {home}\n"
+              f"  seeded: {yes_no((home / SEEDED).exists())}   profile.name: {read_mark(home, PROFILE_NAME) or '(missing)'}\n"
+              f"  color: {profile.color} (label {profile.label})\n  keys section {KEYS_SECTION}: {keys}\n"
+              f"  window running: {yes_no(window_running(config, profile))}")
     return 0
 
 
@@ -488,6 +481,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     commands.add_parser("list")
     status_parser = commands.add_parser("status")
     status_parser.add_argument("profile", nargs="*")
+    new_parser = commands.add_parser("new")
+    new_parser.add_argument("name")
+    new_parser.add_argument("--color", required=True, help="#rrggbb: the icon tile and the window tint")
+    new_parser.add_argument("--label", default=None, help="icon text (default: first two letters of the name)")
+    new_parser.add_argument("--theme", default=None, help="Herdr theme for the first start")
+    new_parser.add_argument("--main", action="store_true", help="mark the existing main home (~/.config/herdr-app) as this profile")
+    new_parser.add_argument("--dry-run", action="store_true")
     launch_parser = commands.add_parser("launch")
     launch_parser.add_argument("profile")
     launch_parser.add_argument("--dry-run", action="store_true")
@@ -506,6 +506,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return list_profiles(config)
         if args.command == "status":
             return show_status(config, args.profile)
+        if args.command == "new":
+            return create_profile(config, args.name, args.color, args.label, args.theme, args.main, args.dry_run)
         if args.command == "deploy":
             return deploy_all(config, args.dry_run)
         if args.command == "desktop":

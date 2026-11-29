@@ -2,7 +2,7 @@
 // and say when each one is ready. Pure functions, no Herdr imports, so they run under node
 // (ade/herdr/tests/stop.test.mjs). The mod (main.js) does the sending; design: docs/left-panel.md.
 
-// Used when the profile has no `stop_prompt` (herdr-profiles.json, written by the launcher as <home>/profile.stop_prompt).
+// Used when the profile has no `<home>/profile.stop_prompt` (a file the owner writes by hand).
 export const DEFAULT_PROMPT =
   "Save a checkpoint of the current work (what is done, what is in progress, next steps, open questions) where this project keeps its handoff, then stop. Start no new work.";
 // An agent counts as finished with a step after resting this long (a queued message starts within a second or two).

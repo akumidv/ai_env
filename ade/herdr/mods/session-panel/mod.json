@@ -1,0 +1,7 @@
+{
+  "place": "none",
+  "title": "Sessions",
+  "palette": [
+    { "title": "Sessions: show panel", "command": "session-panel.show", "words": "sessions agents resume archive" }
+  ]
+}

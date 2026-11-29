@@ -28,8 +28,8 @@ Both are rewritten on every start for the installed version — re-check a name 
 | Area | Layout blocks (in `layouts/my-main.json`) | Mods | Doc |
 |---|---|---|---|
 | Left panel (sidebar) | `sidebar` → `brand`, `spaces`, `agents`, `sidebar-footer` | `space-tree` (clone of `spaces`), `agent-list` (clone of `agents`: other profiles' agents last), `sidebar-chrome` (clone of `workspace-chrome`: brand row and footer, profile tint), `machine-add` (to be cloned) | [docs/left-panel.md](docs/left-panel.md) |
-| Central window | `work` → `tabs`, `main`, `status` | `tab-bar` (clone of `tabs`), `status-bar` (clone of `workspace-status`), shipped `pane` | [docs/central-window.md](docs/central-window.md) |
-| Right panel | `panel` → `panel-tabs`, `panel-body` (`files`, `changes`), `panel-shell` (dock) | `panel-tabs`, `file-panel`, `git-panel`, `panel-shell` | [docs/right-panel.md](docs/right-panel.md) |
+| Central window | `work` → `tabs`, `main-split` (`main` + the companion slots `companion-right`, `companion-down`), `status` | `tab-bar` (clone of `tabs`; also writes the companion slots), `add-menu` (clone of `new-menu`: the `+` popup), `status-bar` (clone of `workspace-status`), `pane-header` (clone of `pane`: its split buttons are the pair controls of two tabs side by side, through `tab-bar.pair-*`; also the companion's header) | [docs/central-window.md](docs/central-window.md) |
+| Right panel | `panel` → `panel-tabs`, `panel-body` (`files`, `changes`, `sessions`), `panel-shell` (dock) | `panel-tabs`, `file-panel`, `git-panel`, `session-panel` ([docs/sessions.md](docs/sessions.md)), `panel-shell` | [docs/right-panel.md](docs/right-panel.md) |
 | Transfer (all areas) | — | `herdr_transfer.py` (export / import of mods, layout, settings, groups, spaces) | [docs/transfer.md](docs/transfer.md) |
 | Profiles (windows, left panel) | filter in `space-tree`, key commands; launchers outside the repo | `space-tree` (proposed: show only the spaces of this window's profile) | [docs/profiles.md](docs/profiles.md) |
 | Voice input (all areas) | indicator block in the status row | `voice` (proposed: hotkey, local speech-to-text daemon, text into the focused terminal) | [docs/voice.md](docs/voice.md) |
@@ -53,17 +53,26 @@ one doc and the others link to it — currently the agent-state model in [docs/l
 
 ## Conventions
 
+- **Herdr's own state first (owner, 2026-11-27).** A fact Herdr stores or exposes is read from Herdr and changed through Herdr's
+  own commands and API. This covers a space's `folder`, name and branch, tab and pane names, terminal labels (`hc label`),
+  `shared` state, layouts, `programs.json` and settings. Never keep a parallel copy of such a fact in `ai_env/` or in a mod.
+  - **Why:** each Herdr version can change its model. Our own copy would then need a migration and could drift from what Herdr
+    shows.
+  - **Initialise instead of fixing up.** If Herdr's value can only be set at creation (`space.folder` is set by `space.new
+    {folder}` and no command changes it), get it right when the thing is created. Do not shadow it later.
+  - **Our own file only for what Herdr has no place for:** agent sessions from the harnesses' stores, which profile owns which space,
+    preview copies. Its area doc says why Herdr cannot hold it.
 - **Shared state** (`shared` / `setShared`) is how mods talk. Keys in use: `space.colors` (spaces), `panel-shell.dock`,
-  `panel-shell.addrs` (right panel), `file-panel.open` (right panel, from terminal links and git-panel's Files button), `git-panel.open` (file-panel's Changes button; request channels: the asker writes, the owner reads, newest `at` wins), `agents.sort`, `sidebar.width`, `space.groups` (space-tree).
+  `panel-shell.addrs` (right panel), `file-panel.open` (right panel, from terminal links and git-panel's Files button), `git-panel.open` (file-panel's Changes button; request channels: the asker writes, the owner reads, newest `at` wins), `agents.sort`, `sidebar.width`, `add-menu.agents` (add-menu only: the last agents each machine reported), `space.groups` (space-tree), `session-panel.delete`, `session-panel.prune` (session-panel only: what its confirm dialog deletes, a session or the prune of a folder; the copy that asked runs it on OK), `session.names` (`{address: manual session name | null}`, written by agent-list after each snapshot, read by tab-bar; see [docs/sessions.md](docs/sessions.md)), `session.ids` (`{address: {app, id}}`: the harness session id of each agent terminal whose session is known, written by agent-list after each snapshot, read by tab-bar's copy button; same doc), `tab-bar.split` (`{spaceId: {tab, dir: "right" | "down"}}`: the tab shown beside the active one in each space, tab-bar only, its popup copy included; read by `pane-header`; see [docs/central-window.md](docs/central-window.md) "Two tabs side by side").
   `profile.tint` (space-tree only: the chrome colour with the profile colour mixed in; read by `tab-bar`, `agent-list`, `sidebar-chrome`),
   `space.owned`, `space.foreign` (space-tree only, when profiles are on: the ids this window owns, the active space when it is another profile's; read by `agent-list`, `panel-shell`, `status-bar`),
   `agent.since`, `agent.state` (written by space-tree only, from its poll; `tab-bar` and `status-bar` only read `agent.state`; see the left-panel doc).
   A key has one writer; readers only read. Name keys `<mod>.<thing>`.
 - **Per-viewer prefs** in `localStorage` (`git-panel.prefs`, `machines.folded`); never state another mod needs.
-- **Files outside the app** (state written by the status line or hooks) go to `~/.local/state/ai_env/<component>/`,
+- **Files outside the app** (state written by the status line or hooks) go to the one root `~/.config/herdr-app/ai_env/` (the main home's `ai_env`: `profiles.json`, `compacted/`, `sessions/`, `exports/`, `backups/`; mods read it `home()`-relative, a profile window's own `appHome()` is another folder),
   read with `readTextFile` (`on: machine` for a remote one). Raw runtime data never enters the repo.
 - **Layout file**: never `layout.set` (it deletes `layouts/.state/<name>.json`: the panel shown, sizes, the stack's child).
-  Run-time edits go through the layout file with `writeTextFile` (see panel-shell); `herdr_sync.py` keeps those run-time parts.
+  Run-time edits go through the layout file with `writeTextFile` (panel-shell: the dock's stack; tab-bar: the companion slots); `herdr_sync.py` keeps those run-time parts (`VOLATILE`).
 - **Colors** from `theme()` (`t.working`, `t.blocked`, `t.done`, `t.accent`, `t.dim`, …) — not hex, so themes work.
   Space avatars use the fixed `MARK` palette (same in `spaces` and `picker`).
 - **Icons**: SVG with `currentColor` in the mod's folder or `mods/workspace-chrome/` (shipped: spinner, plus, check, server, monitor, chevrons, …);

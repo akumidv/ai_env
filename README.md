@@ -9,7 +9,7 @@ Whole configs, keys, logs and collected data stay on the machine.
 
 | Folder | What it sets up | Lands in |
 |---|---|---|
-| [`harness-status-line/`](harness-status-line/README.md) | Status lines for Claude Code, Qwen Code, Codex, MiniMax Code and a shared analyzer of all harness logs (limits, burn rate, load modes) | `~/.claude`, `~/.qwen`, `~/.codex*`, `~/.minimax`, `~/.local/share/harness-status-line`, a cron line |
+| [`harness-status-line/`](harness-status-line/README.md) | Status lines for Claude Code, Qwen Code, Codex, MiniMax Code and a shared analyzer of all harness logs (limits, burn rate, load modes) | `~/.claude`, `~/.qwen`, `~/.codex*`, `~/.minimax`, `~/.local/share/harness-status-line` |
 | [`ade/`](ade/) | Add-ons for ADEs (agentic development environments): one subfolder per app | the app's config home |
 | [`ade/herdr/`](ade/herdr/README.md) | Herdr mods (git panel, files with preview and terminal file links, a dock of bash tabs under the right panel, a tab bar) and the `my-main` layout | `~/.config/herdr-app` |
 
@@ -38,12 +38,12 @@ Every component has the same three commands in its own sync tool:
 git clone <this repo> ~/workspace/ai_env && cd ~/workspace/ai_env
 # Dev layer: akmon is a git-pinned dev dependency in .venv (needs uv and python >= 3.12)
 uv sync
-# Status lines (needs python3 ≥ 3.11, bash ≥ 4.2, jq, awk); see harness-status-line/README.md for the cron line
+# Status lines (needs python3 ≥ 3.11, bash ≥ 4.2, jq, awk); see harness-status-line/README.md for recording with no open session
 (cd harness-status-line && python3 harness_status_line.py deploy --dry-run && python3 harness_status_line.py deploy)
 # Herdr add-ons (install Herdr first and start it once so ~/.config/herdr-app exists)
 (cd ade/herdr && python3 herdr_sync.py deploy && herdr-app do layout.switch '{"name":"my-main"}')
-# Herdr profiles (optional): the profile names/colours are local data, not in the repo
-# mkdir -p ~/.config/ai_env && cp ade/herdr/profiles.example.json ~/.config/ai_env/herdr-profiles.json   # then edit it
+# Herdr profiles (optional): names and colours are marks in the profile folders, not in the repo
+# (cd ade/herdr && python3 herdr_profile.py new NAME --main --color #3b6fd4)   # mark the main home, then `new NAME --color #rrggbb` per profile
 ```
 
 Each `deploy` can be rerun: it changes nothing when the machine is already in sync.

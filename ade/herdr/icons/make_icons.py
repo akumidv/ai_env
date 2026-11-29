@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
 """Draw the profile icons (a coloured tile with a short label) into the local state folder, never into the repo.
 
-  python3 icons/make_icons.py [--out DIR]     default DIR: <state dir>/icons (~/.local/state/ai_env/herdr/icons)
+  python3 icons/make_icons.py [--out DIR]     default DIR: <state dir>/icons (~/.config/herdr-app/ai_env/icons)
 
-The profiles (names, icon labels, colours) come from the local profile table, the same file herdr_profile.py reads
-($HERDR_PROFILES_CONFIG or ~/.config/ai_env/herdr-profiles.json; start from ../profiles.example.json).
+The profiles (names, icon labels, colours) are the profile homes herdr_profile.py finds on disk.
 Needs Pillow (`pip install pillow`), only for this drawing; herdr_profile.py itself is stdlib-only and runs this
-script on demand (`desktop`) when an icon is missing or older than the table.
+script on demand (`desktop`) when an icon is missing or older than a profile's marks.
 """
 import argparse
 import sys

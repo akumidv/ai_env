@@ -92,33 +92,71 @@
           "type": "row",
           "children": [
             {
-              "id": "main",
-              "type": "block",
-              "content": {
-                "tab": "active",
-                "pane": {
-                  "header": {
-                    "content": {
-                      "mod": "pane"
-                    },
-                    "reveal": "always",
-                    "height": 30,
-                    "position": "top"
-                  },
-                  "background": "background",
-                  "border": {
-                    "width": 1,
-                    "color": "border"
-                  },
-                  "focus": {
-                    "width": 1,
-                    "color": "accent"
-                  },
-                  "radius": 10,
+              "id": "main-split",
+              "type": "column",
+              "gap": 8,
+              "children": [
+                {
+                  "id": "main-row",
+                  "type": "row",
                   "gap": 8,
-                  "lone": true
+                  "children": [
+                    {
+                      "id": "main",
+                      "type": "block",
+                      "content": {
+                        "tab": "active",
+                        "pane": {
+                          "header": {
+                            "content": {
+                              "mod": "pane-header"
+                            },
+                            "reveal": "always",
+                            "height": 30,
+                            "position": "top"
+                          },
+                          "background": "background",
+                          "border": {
+                            "width": 1,
+                            "color": "border"
+                          },
+                          "focus": {
+                            "width": 1,
+                            "color": "accent"
+                          },
+                          "radius": 10,
+                          "gap": 8,
+                          "lone": true
+                        }
+                      },
+                      "size": {
+                        "weight": 3
+                      }
+                    },
+                    {
+                      "id": "companion-right",
+                      "type": "stack",
+                      "children": [],
+                      "hidden": true,
+                      "size": {
+                        "weight": 3
+                      }
+                    }
+                  ],
+                  "size": {
+                    "weight": 1
+                  }
+                },
+                {
+                  "id": "companion-down",
+                  "type": "stack",
+                  "children": [],
+                  "hidden": true,
+                  "size": {
+                    "weight": 1
+                  }
                 }
-              },
+              ],
               "size": {
                 "weight": 3
               }
@@ -138,59 +176,74 @@
                   }
                 },
                 {
-                  "id": "panel-body",
-                  "type": "stack",
-                  "children": [
-                    {
-                      "id": "changes",
-                      "type": "block",
-                      "content": {
-                        "mod": "git-panel"
-                      }
-                    },
-                    {
-                      "id": "files",
-                      "type": "block",
-                      "content": {
-                        "mod": "file-panel"
-                      }
-                    }
-                  ],
-                  "active": "changes",
-                  "size": {
-                    "weight": 3
-                  }
-                },
-                {
-                  "id": "panel-shell",
+                  "id": "panel-split",
                   "type": "column",
+                  "gap": 8,
                   "children": [
                     {
-                      "id": "panel-shell-bar",
-                      "type": "block",
-                      "content": {
-                        "mod": "panel-shell"
-                      },
+                      "id": "panel-body",
+                      "type": "stack",
+                      "children": [
+                        {
+                          "id": "changes",
+                          "type": "block",
+                          "content": {
+                            "mod": "git-panel"
+                          }
+                        },
+                        {
+                          "id": "files",
+                          "type": "block",
+                          "content": {
+                            "mod": "file-panel"
+                          }
+                        },
+                        {
+                          "id": "sessions",
+                          "type": "block",
+                          "content": {
+                            "mod": "session-panel"
+                          }
+                        }
+                      ],
+                      "active": "changes",
                       "size": {
-                        "px": 32
+                        "weight": 3
                       }
                     },
                     {
-                      "id": "panel-shell-term",
-                      "type": "stack",
-                      "children": []
+                      "id": "panel-shell",
+                      "type": "column",
+                      "resizable": false,
+                      "children": [
+                        {
+                          "id": "panel-shell-bar",
+                          "type": "block",
+                          "content": {
+                            "mod": "panel-shell"
+                          },
+                          "size": {
+                            "px": 32
+                          }
+                        },
+                        {
+                          "id": "panel-shell-term",
+                          "type": "stack",
+                          "children": []
+                        }
+                      ],
+                      "size": {
+                        "weight": 2
+                      },
+                      "min": 80,
+                      "background": "surface",
+                      "border": {
+                        "width": 1,
+                        "color": "border"
+                      },
+                      "radius": 10
                     }
-                  ],
-                  "size": {
-                    "weight": 2
-                  },
-                  "min": 80,
-                  "background": "surface",
-                  "border": {
-                    "width": 1,
-                    "color": "border"
-                  },
-                  "radius": 10
+                  ]
                 }
               ],
               "size": {
@@ -198,7 +251,8 @@
               },
               "min": 320,
               "max": 2400,
-              "gap": 8
+              "gap": 8,
+              "resizable": false
             }
           ],
           "padding": 8,

@@ -8,8 +8,8 @@
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle, InputState, Input } from "gpui-base";
-import { spaces, machines, panes, agents, run, openOverlay, exec, hc, theme, shared, setShared, watchFolder, window, layout, checking, nextCommand, home, appHome, readTextFile, writeTextFile, setWindowTitle } from "herdr";
-import { trackSince, publishState, worstOf } from "./agent-state.js";
+import { spaces, machines, panes, agents, run, openOverlay, exec, hc, theme, shared, setShared, watchFolder, window, layout, checking, nextCommand, home, appHome, readTextFile, writeTextFile, setWindowTitle, pickFolder } from "herdr";
+import { trackSince, publishState, worstOf, headerState } from "./agent-state.js";
 import { parseProfiles, validProfilesText, visibleSpaces, claimable, withClaims, pickByIndex, pickNext } from "./profile.js";
 import { tintChrome } from "./tint.js";
 
@@ -62,28 +62,31 @@ const GROUPS = "space.groups";
 const SINCE = "agent.since";
 const STATE = "agent.state";
 const LOCAL = "local";
-// A PostCompact hook writes `<dir>/<terminal id>` = epoch seconds; an agent that rests after its compact shows
-// quiet (idle, no cache chip) until it works again (agent-state.js, docs/left-panel.md). Read every COMPACT_POLL.
-const COMPACTED_DIR = "/.local/state/ai_env/herdr/compacted";
+// A PostCompact hook (manual /compact only) and a SessionStart hook write `<dir>/<terminal id>` = epoch seconds; an agent
+// that rests after it has no cache chip until it works again, and sleeps once seen (agent-state.js, docs/left-panel.md).
+// Read every COMPACT_POLL.
+// ROOT is home()-relative: the main home is always herdr-app, a profile window's own appHome() is another folder.
+const ROOT = "/.config/herdr-app/ai_env";
+const COMPACTED_DIR = ROOT + "/compacted";
 const COMPACT_POLL = 30000;
 const COMPACT_SCRIPT = 'cd "$1" 2>/dev/null || exit 0; for f in *; do [ -f "$f" ] && printf "%s %s\\n" "$f" "$(cat "$f")"; done; exit 0';
 // `space-tree.import-groups` reads this file (written by ade/herdr/herdr_transfer.py import), applies it and deletes it:
 // { groups: [{ machine: name | null, name, folded, spaces: [spaceId…] }], colors: { spaceId: colour } }.
-const IMPORT_GROUPS = "/.local/state/ai_env/herdr/import-groups.json";
+const IMPORT_GROUPS = ROOT + "/import-groups.json";
 const groupKey = (machine) => machine ?? LOCAL;
 // "" is the implicit Ungrouped place of a machine.
 const slot = (machine, groupId) => JSON.stringify([groupKey(machine), groupId]);
 // A group dragged onto a machine header goes to the end of that machine's groups.
 const END = "*end";
 
-// Profiles (docs/profiles.md). `<appHome>/profile.name` (one line, written by the launcher) names this window's
+// Profiles (docs/profiles.md). `<appHome>/profile.name` (one line, written by `herdr_profile.py`) names this window's
 // profile; absent or empty = profiles off, every space is shown and nothing below runs. PROFILES_FILE is shared by
 // all windows: { default, spaces: { <spaceId>: <profile> } }; this mod is the only one that writes it (claims).
 const PROFILE_NAME = "/profile.name";
-// `<appHome>/profile.color` (one hex line, written by the launcher): mixed into the chrome colour as shared "profile.tint".
+// `<appHome>/profile.color` (one hex line, written by `herdr_profile.py new`): mixed into the chrome colour as shared "profile.tint".
 const PROFILE_COLOR = "/profile.color";
 const TINT = "profile.tint";
-const PROFILES_FILE = "/.local/state/ai_env/herdr/profiles.json";
+const PROFILES_FILE = ROOT + "/profiles.json";
 const PROFILES_POLL = 2000;
 // After a failed claim wait this long before trying again (checkNew ticks every 250 ms).
 const CLAIM_RETRY = 5000;
@@ -687,6 +690,19 @@ export default class Spaces extends View {
     return this.groupsOf(machine).find((g) => g.spaces.includes(spaceId))?.id ?? "";
   }
 
+  // A new space on this computer asks for its folder first: Herdr sets `space.folder` only at creation (docs/left-panel.md
+  // "Working folder of a space"); cancelling creates nothing. The picker browses this computer only, so a space on
+  // another machine (`machine` set) is created as before, without a folder; so is one when the picker itself fails.
+  newSpace(machine, cx) {
+    if (machine) { run("space.new", { machine }); return; }
+    cx.spawn(async () => {
+      let folder;
+      try { folder = await pickFolder({ prompt: "Create space" }); }
+      catch { run("space.new", { machine: "" }); return; }
+      if (folder) run("space.new", { folder, machine: "" });
+    });
+  }
+
   addGroup(machine, cx) {
     const id = `g${Date.now().toString(36)}`;
     const taken = new Set(this.groupsOf(machine).map((g) => g.name));
@@ -810,7 +826,7 @@ export default class Spaces extends View {
       const rebuilt = this.rebuilt(machine) || !!repair;
       const login = machine?.state === "needs_login" ? `hc machine login ${m}` : null;
       const folded = this.folded.has(m);
-      const worst = this.worst(mine);
+      const worst = headerState(this.worst(mine), folded); // only a folded machine shows its aggregate
       const icon = svg(`mods/workspace-chrome/${m ? "server" : "monitor"}.svg`).size(13).flex_none();
       const badge = div().absolute().right(-3).bottom(-2).size(6).rounded(3).border_1().border_color(shared(TINT) ?? t.chrome).bg(connected ? t.ansi2 : t.dim);
       // A dragged group dropped on a machine's header goes to the end of its groups.
@@ -847,12 +863,12 @@ export default class Spaces extends View {
             .on_click((_e, cx) => { cx.stop_propagation(); this.addGroup(m, cx); }).child(svg("mods/workspace-chrome/folder-plus.svg").size(12))))
           .when(connected, el => el.child(div().id(`machine-add-${m ?? "local"}`).flex_none().px(4).rounded(4).hover(s => s.bg(t.hover).text_color(t.foreground))
             .tooltip("New space")
-            .on_click((_e, cx) => { cx.stop_propagation(); run("space.new", { machine: m ?? "" }); }).child("+")))
+            .on_click((_e, cx) => { cx.stop_propagation(); this.newSpace(m ?? null, cx); }).child("+")))
           .child(div().size(6).rounded(3).flex_none().bg(connected ? t.ansi2 : t.dim))
           .child(svg(`mods/workspace-chrome/chevron-${folded ? "right" : "down"}.svg`).size(11).flex_none()));
       const empty = h_flex().id(`machine-new-${m ?? "local"}`).h(28).flex_none().px(collapsed ? 0 : 8).gap(7).items_center().rounded(7)
         .text_size(12).text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground))
-        .on_click(() => run("space.new", { machine: m ?? "" }))
+        .on_click((_e, cx) => this.newSpace(m ?? null, cx))
         .when(collapsed, el => el.w(RAIL_CELL).rounded(6).justify_center().tooltip(`New space on ${m ?? "this computer"}`)
           .child(h_flex().size(18).rounded(5).border_1().border_color(t.dim).items_center().justify_center()
             .child(svg("mods/workspace-chrome/plus.svg").size(10))))
@@ -903,12 +919,12 @@ export default class Spaces extends View {
     // The Ungrouped header is a drop place: it shows while it holds spaces, or while a grouped space is dragged.
     // Only a real drag (`dragging`): shown on a plain press, it would push the rows down before the release
     // lands, and the click on the space would be lost.
-    if (!collapsed && (loose.length || (this.dragging && this.pressed !== null && grouped.has(this.pressed)))) items.push(this.groupHead(machine, null, loose.length, this.worst(loose), t));
+    if (!collapsed && (loose.length || (this.dragging && this.pressed !== null && grouped.has(this.pressed)))) items.push(this.groupHead(machine, null, loose.length, headerState(this.worst(loose), false), t)); // Ungrouped never folds: no mark
     add(loose, true);
     for (const g of list) {
       const inside = new Set(g.spaces);
       const held = mine.filter((r) => inside.has(r.w.id));
-      const worst = this.worst(held);
+      const worst = headerState(this.worst(held), g.folded); // only a folded group shows its aggregate
       // The group may also hold spaces of another profile: the count is of those shown here.
       const count = g.spaces.filter((id) => this.view.ids.has(id)).length;
       items.push(collapsed ? this.groupMark(machine, g, worst, t) : this.groupHead(machine, g, count, worst, t));
@@ -918,7 +934,8 @@ export default class Spaces extends View {
   }
 
   // A group's header, or Ungrouped's with `group` null: a drop place for a dragged space. `worst` = the aggregate
-  // agent mark of its spaces. The group's header also folds on click, renames on double-click, deletes with ✕
+  // agent mark of its spaces while the group is folded, else null (headerState). The group's header also folds on click,
+  // renames on double-click, deletes with ✕
   // (shown only while the pointer is over the header; hidden, it keeps its width so nothing shifts)
   // and is itself dragged onto another group's header to go right before it.
   groupHead(machine, group, count, worst, t) {
@@ -981,7 +998,8 @@ export default class Spaces extends View {
         .child(svg("mods/workspace-chrome/x.svg").size(10))));
   }
 
-  // The rail's mark of a group: its initial and fold state, tinted by its worst agent; click folds.
+  // The rail's mark of a group: its initial and fold state, tinted by its worst agent while folded (`worst` null
+  // when expanded: its space cells below carry their own dots); click folds.
   groupMark(machine, group, worst, t) {
     return railCell(h_flex().id(`group-${groupKey(machine)}-${group.id}`).w(RAIL_CELL).h(20).gap(2).rounded(6).items_center().justify_center()
       .text_size(10).text_color(worst ? stateColor(worst, t) : t.dim).cursor_pointer().hover(s => s.bg(t.hover))
@@ -1159,7 +1177,8 @@ export default class Spaces extends View {
         .when(collapsed, el => el.pl(0).pr(0).justify_center())
         .when(!collapsed, el => el.child("Spaces"))
         .child(div().id("space-new").size(26).flex_none().flex().items_center().justify_center().rounded(6).hover(s => s.bg(t.hover).text_color(t.foreground))
-          .on_click(() => run("space.new")).child(svg("mods/workspace-chrome/plus.svg").size(14))))
+          // As before on another machine's space (Herdr picks the machine); on this computer, the folder first.
+          .on_click((_e, cx) => { if (spaces().find((s) => s.active)?.machine) run("space.new"); else this.newSpace(null, cx); }).child(svg("mods/workspace-chrome/plus.svg").size(14))))
       .when(Boolean(foreign), el => el.child(this.foreignRow(foreign, t, collapsed)))
       .child(v_flex().flex_1().min_h(0).px(collapsed ? 0 : 8).pb(14).overflow_y_scrollbar().mode("always").track_scroll(this.scroll)
         // A block above (another mod's) growing, or the window resizing, shrinks this list and can push the active space out.

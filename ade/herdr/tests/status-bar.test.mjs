@@ -10,7 +10,7 @@ const here = dirname(fileURLToPath(import.meta.url));
 const dir = mkdtempSync(join(tmpdir(), "status-bar-"));
 copyFileSync(join(here, "../mods/status-bar/status.js"), join(dir, "status.mjs"));
 const {
-  parseGitStatus, isForeign, profileAgents, stateOf, countAgents, nextAgent, AGENT_COLOR,
+  parseGitStatus, gitKey, isForeign, profileAgents, stateOf, countAgents, nextAgent, AGENT_COLOR,
   isClaude, limitsAgent, STALE_MS, HIDDEN_MS, visibleSummary, formatAge, segmentTip, toneKey, terminalFile, summaryFile,
 } = await import(join(dir, "status.mjs"));
 
@@ -35,6 +35,13 @@ assert.deepEqual(parseGitStatus("# branch.head main\n# branch.ab junk\n! ignored
 assert.equal(parseGitStatus(""), null, "no header");
 assert.equal(parseGitStatus("fatal: not a git repository"), null);
 assert.equal(parseGitStatus(undefined), null);
+
+// ---- where git runs: the active space's working folder (tests/working-folder.test.mjs); its key
+{
+  assert.notEqual(gitKey({ cwd: "/a", on: null }), gitKey({ cwd: "/b", on: null }), "another folder asks git again");
+  assert.notEqual(gitKey({ cwd: "/a", on: null }), gitKey({ cwd: "/a", on: "box" }), "another machine asks git again");
+  assert.equal(gitKey({ cwd: "/a", on: null }), gitKey({ cwd: "/a", on: null }));
+}
 
 // ---- agents of this profile
 const agent = (address, space, status, extra = {}) => ({ address, space, status, program: { key: "claude", agent: true }, app: "claude-code", focused: false, ...extra });

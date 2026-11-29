@@ -1,0 +1,5 @@
+{
+  "terminal": { "ctrl-f": "terminal.search", "ctrl-shift-f": "panel-tabs.find-in-terminals", "ctrl-alt-shift-f": "panel-tabs.find-in-all-terminals" },
+  "global": { "ctrl-alt-shift-f": "panel-tabs.find-in-all-terminals" },
+  "mod:file-panel": { "ctrl-shift-f": "file-panel.find-in-files", "ctrl-f": "file-panel.find", "ctrl-s": "file-panel.save", "ctrl-alt-shift-f": "panel-tabs.find-in-all-terminals" }
+}

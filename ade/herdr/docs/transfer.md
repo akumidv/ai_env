@@ -18,7 +18,7 @@ three open choices below were taken as recommended). Cross-area: it covers the m
 
 ## The tool
 
-`ade/herdr/herdr_transfer.py` (same conventions as `herdr_sync.py`: `HERDR_APP_HOME`, backups in `~/.local/state/ai_env/backups/herdr/<time>/`, idempotent).
+`ade/herdr/herdr_transfer.py` (same conventions as `herdr_sync.py`: `HERDR_APP_HOME`, backups in `~/.config/herdr-app/ai_env/backups/<time>/`, idempotent).
 
 ```
 python3 herdr_transfer.py export [FILE] [--no-workspace] [--allow-drift]
@@ -28,13 +28,13 @@ python3 herdr_transfer.py import FILE [--apply] [--only env|workspace] [--agents
 - **export** reads the repo (mods, layout), the app home (settings, keys, `layouts/.state/my-main.json` → sizes and the stack child only) and the open window
   (`herdr-app ls` / `panes()` data for the workspace, `shared.json` read-only for `space.groups` and `space.colors`).
   It refuses when `herdr_sync.py status` is not in sync, unless `--allow-drift`. Default file:
-  `~/.local/state/ai_env/herdr/exports/herdr-<date>.tar.gz` (folder 0700, file 0600). It holds project names and paths, so it **never goes into the repo**.
+  `~/.config/herdr-app/ai_env/exports/herdr-<date>.tar.gz` (folder 0700, file 0600). It holds project names and paths, so it **never goes into the repo**.
 - **import** is a dry run unless `--apply`: it prints every action. Order: preflight (the app answers `herdr-app status`; version differences warned) →
   env (deploy mods and layout through `herdr_sync.py --repo <unpacked dir>`; merge settings and keys with a backup) → `layout.switch my-main` and the clicks →
   workspace (spaces first, then groups and colours). A space that already exists (same machine, folder, name) is skipped. It never closes or renames anything and never takes focus (`focus: false`).
 - A folder that does not exist on the new machine: the space is not created (it would silently start in home); it is skipped and reported ("clone the repo, then import again").
 - Groups and colours: `herdr-app do space-tree.import-groups` — a new command in `space-tree`; the tool writes the mapping (`{machine, group, folded, spaces: [space id]}` and `{space id: colour}`
-  with the **new** ids) to `~/.local/state/ai_env/herdr/import-groups.json` and the command reads it with `readTextFile`, applies it through `editGroups` (the single writer) and deletes the file.
+  with the **new** ids) to `~/.config/herdr-app/ai_env/import-groups.json` and the command reads it with `readTextFile`, applies it through `editGroups` (the single writer) and deletes the file.
 
 ## Bundle shape (`manifest.json` first, then)
 
@@ -59,7 +59,7 @@ workspace.json                 {layout, machines: [{machine|null, groups: [{name
 
 ## Open / not decided
 
-- Resume of agent sessions (a SessionStart hook writing the session id per terminal, see the 2026-11-25 checkpoint) — a separate component, not part of this tool.
+- Resume of agent sessions on the same machine is built in the agents list (docs/left-panel.md "Resume after a restart"); moving them to another machine stays out of scope.
 - Remote machines: their spaces are exported with `machine`, but import only recreates them when the same machine name is connected; otherwise reported.
 
 ## As built / deviations

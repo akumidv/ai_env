@@ -3,12 +3,13 @@
 //   { [spaceId]: { tabs: [{ id, name, tree }], active, seq } }
 //   tree = { addr } | { dir: "row" | "column", children: [tree, ...] }
 // Terminals are core terminals (hc run --keep, named ps-<space>-<n>, started in the space's
-// folder), so they outlive Herdr and come back as shells in the same folder after a reboot.
+// working folder), so they outlive Herdr and come back as shells in the same folder after a reboot.
 // This mod is the bar (layout block `panel-shell-bar`); it rewrites the stack `panel-shell-term`
 // in the layout file (never layout.set: that drops the layout's clicks) and selects the tab.
 import { View, div, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { spaces, panes, focused, hc, exec, run, theme, home, appHome, readTextFile, writeTextFile, shared, setShared, window, checking, nextCommand, layout } from "herdr";
+import { workingRoot } from "./working-folder.js";
 
 const STACK = "panel-shell-term";
 const sid = (spaceId) => spaceId.replace(/^sp/, "").slice(0, 16);
@@ -75,18 +76,18 @@ export default class PanelShell extends View {
   save(s, dock) { setShared("panel-shell.dock", { ...docks(), [s.id]: dock }); }
   activeTab(dock) { return dock?.tabs.find((x) => x.id === dock.active) ?? dock?.tabs[0] ?? null; }
 
-  // The space's workspace folder = where its panes work (what Files / Changes show): the repo root (or
-  // folder) of its focused pane, else of its first pane away from home. `space.folder` is only the
-  // folder the space was created in and goes stale (the name follows the pane, the folder does not),
-  // so it is the fallback when no pane is away from home.
-  async folder(s) {
-    const tabs = new Set(s.tabs.map((x) => x.id)), mine = panes().filter((p) => tabs.has(p.tab) && p.cwd);
-    const away = mine.filter((p) => p.cwd !== home());
-    if (!away.length && s.folder && s.folder !== home()) return s.folder; // home = nobody chose one
-    const first = away.find((p) => p.focused) ?? away[0] ?? mine[0];
-    if (!first) return null;
-    const top = await exec("git", ["rev-parse", "--show-toplevel"], { cwd: first.cwd, on: s.machine }).catch(() => null);
-    return top?.code === 0 ? top.stdout.trim() : first.cwd;
+  // The space's working folder W (working-folder.js, docs/left-panel.md "Working folder of a space"): the folder it was
+  // made with, else its first terminal's git toplevel (else that folder); null = that machine's home.
+  async folder(s) { return (await workingRoot(s, panes(), home(), exec)).cwd; }
+
+  // `cd` in the current dock terminal to the space's working folder.
+  cdWorking(tab, cx) {
+    const s = this.space(), at = this.current(tab);
+    if (!s || !at) return;
+    cx.spawn(async () => {
+      const dir = await this.folder(s);
+      if (dir) await hc(["send", at, `cd ${JSON.stringify(dir)}`]).catch(() => null);
+    });
   }
 
   async newTerminal(s, dock) {
@@ -135,7 +136,8 @@ export default class PanelShell extends View {
         if (JSON.stringify(dock) !== before) this.save(s, dock);
         const f = focused(), tab = this.activeTab(dock);
         if (f && !f.pane && leaves(tab.tree).includes(f.terminal)) this.lastFocus[tab.id] = f.terminal;
-        // git-panel / file-panel ignore focus on dock terminals (they aren't project panes).
+        // The dock's terminals, for any mod that tells them from project panes (no reader since Files, Changes and the
+        // status bar show the space's working folder whatever has focus).
         const addrs = Object.values(docks()).flatMap((d) => d.tabs.flatMap((x) => leaves(x.tree))).sort();
         if (JSON.stringify(shared("panel-shell.addrs")) !== JSON.stringify(addrs)) setShared("panel-shell.addrs", addrs);
         await this.show(dock);
@@ -258,16 +260,12 @@ export default class PanelShell extends View {
     return h_flex().id("panel-shell-bar").size_full().px(6).gap(3).items_center().text_size(12).bg(t.chrome).border_b(1).border_color(t.border)
       .child(h_flex().id("ps-tabs").flex_1().min_w(0).h_full().gap(3).items_center().overflow_x_scrollbar()
         .children((dock?.tabs ?? []).map(pill))
-        .child(button(t, "ps-new", "+", "New bash tab (in the workspace folder)", (cx) => this.newTab(cx))))
+        .child(button(t, "ps-new", "+", "New bash tab (in the space's working folder)", (cx) => this.newTab(cx))))
       .when(Boolean(this.foreign), (e) => e.child(div().flex_1().truncate().text_size(11).text_color(t.dim).child("other profile's space: its dock is in that window")))
       .when(Boolean(this.error), (e) => e.child(div().flex_none().max_w(160).truncate().text_size(11).text_color(t.ansi1).tooltip(this.error).child(this.error)))
       .child(button(t, "ps-split-r", "◫", "Split right: a new bash beside the current one", (cx) => this.split("row", cx)))
       .child(button(t, "ps-split-d", "⬓", "Split down: a new bash under the current one", (cx) => this.split("column", cx)))
-      .child(button(t, "ps-cd", "cd", "cd the current dock terminal to the focused pane's folder", () => {
-        const f = focused(), pane = f?.pane ? panes().find((p) => p.pane === f.pane) : null, at = this.current(tab);
-        const d = pane?.cwd || s?.folder;
-        if (at && d) hc(["send", at, `cd ${JSON.stringify(d)}`]);
-      }))
+      .child(button(t, "ps-cd", "cd", "cd the current dock terminal to the space's working folder", (cx) => this.cdWorking(tab, cx)))
       .child(button(t, "ps-close-pane", "✕", "Close the current dock terminal", (cx) => this.closePane(cx), { danger: true }))
       .child(button(t, "ps-hide", "⌄", "Hide the dock (palette: Toggle panel terminal)", () => run("layout.hide", { id: "panel-shell" })));
   }

@@ -53,7 +53,7 @@ the same status in the central window's tabs.
 - **Managing groups**: `+` on a machine header creates one, drag a space onto a group header, double-click renames, **drag a group header onto another
   group's header of the same machine to put it right before that one** (onto the machine header: to the end). The shipped
   `menu` mod's space menu cannot be extended, so a "Move to group" entry would need an own small overlay — dropped, dragging a space onto a group is enough.
-- **Rail** (narrow sidebar): machine and group marks only, tinted by their worst status.
+- **Rail** (narrow sidebar): machine and group marks only, tinted by their worst status while folded (see "Header marks only while folded" below).
 - **`±N` changed files** (dropped: the shipped row already shows the changed-files count, e.g. 9 on akmon; the design below is kept only as history): `git status --porcelain` count, per visible repo, throttled and triggered by the same events as the git tail
   (agent turn end, folder watch); never a periodic scan of every space. The shipped code avoids worktree scans deliberately.
 - **Agent marks**: every pane with `program.agent` in any tab of the space, drawn with the same glyph as in the tab bar, at most 6, then `+n`.
@@ -70,7 +70,7 @@ no files outside Herdr.
 | asks (question / confirmation) | `blocked` | `?` in a ring, pulsing | blue, strong (`t.done`) |
 | waits for prompt | `done` | hourglass (`mods/space-tree/hourglass.svg`): the best time to answer | yellow (`t.working`) |
 | idle, seen | `idle` | hourglass, the same as `done` (not in tabs) | yellow (`t.working`) |
-| sleeping (fresh context) | `sleeping`: quiet after `/compact`, `/clear` or a new session (below) | empty ring | light blue (`t.accent`) |
+| sleeping (fresh context) | `sleeping`: seen and quiet after a manual `/compact`, `/clear` or a new session (below) | empty ring | light blue (`t.accent`) |
 | cache chip | not working for ≥ 40 min | an SVG clock alone (the agents list below shows the minutes) | red (`t.blocked`) |
 | cache expired | not working for ≥ 60 min | filled dot in the sleeping ring's footprint (no clock, no time) | red (`t.blocked`) |
 
@@ -85,24 +85,67 @@ deliberately does not use `t.blocked`; red is kept for the cache chip.
 - `/compact` is not special: it runs as `working`, and the timer restarts when it stops.
 - **One indicator per agent (owner's choice 2026-11-26; before, glyph and chip showed side by side and read as two agents):**
   asks (`?`) or working (spinner) first, else the cache chip, else waits (yellow hourglass, `done` or `idle`) or sleeps (light blue ring, `t.accent`); a tab shows nothing for idle agents with the cache fine.
-  The same single mark is used for a tab, a group and a machine header (their aggregate from `worstOf`); the rail shows a dot only when something speaks.
+  The same single mark is used for a tab, a group and a machine header (their aggregate from `worstOf`; a header shows it only while folded, see below); the rail shows a dot only when something speaks.
 - Aggregation up (space → group → machine): cache chip (red) > asks > waits > working > idle > sleeping. A space whose agents
   all sleep is dimmed: grey name, faded avatar (grey number on the rail); one awake agent lights it up again (added 2026-11-26).
 - **Prepare to stop (built; owner accepted 2026-11-26: prompt in the profile config, `working` only, no interrupt).** The agents list's header has an archive button.
-  A click asks for confirmation ("N working agents will get the checkpoint prompt, then /compact"); *Start* sends the profile's prompt (`profile.stop_prompt`, from `herdr-profiles.json`
-  `stop_prompt`, else a built-in default) with `hc send <terminal> <text>` to every agent that is `working`, is Claude Code (`program.key === "claude"`), is on this computer and in a
+  A click asks for confirmation ("N working agents will get the checkpoint prompt, then /compact"); *Start* sends the profile's prompt (`<home>/profile.stop_prompt`, a file the owner writes by hand,
+  else a built-in default) with `hc send <terminal> <text>` to every agent that is `working`, is Claude Code (`program.key === "claude"`), is on this computer and in a
   space this window owns. Not `blocked` ones (the text would answer their question), not idle / done ones, not other harnesses. Nothing is interrupted: Claude Code queues the text
   until the turn ends. Every 2 s `advance()` (`mods/agent-list/stop.js`) moves each agent on: *saving* (resting 10 s = the checkpoint turn is over; work or a question restarts the
   timer; 20 min limit) -> `hc send <terminal> /compact` -> *compacting* -> *ready* (the compact marker file below, else work followed by 10 s of rest; 5 min limit -> failed).
   The strip under the header shows `n/m ready` and each agent's phase; *Cancel* only stops the following steps (what was sent stays sent). The state lives in the mod (this window only),
   nothing is written to shared state. Not verified with a real run yet.
-- **After `/compact`, `/clear` or a new session an agent is quiet (built; `/clear` and new sessions added 2026-11-26).** A compacted or fresh context is small, so a cold
-  prompt cache costs next to nothing and "waiting for you" is no news (a reused terminal keeps its old `since`, so without this a new session showed the red chip at once).
-  A `PostCompact` hook and a `SessionStart` hook with matcher `startup|clear` of Claude Code write the epoch seconds to `~/.local/state/ai_env/herdr/compacted/<HC_TERMINAL_ID>` (the terminal id the hook inherits; an agent's `address` is that bare id
-  for terminals on this computer). `space-tree` reads the folder every 30 s (one `exec`, never from render) and `publishState` (`agent-state.js`, `quietAfterCompact`) publishes such an
-  agent as `sleeping` (a light blue empty ring (`t.accent`), no cache chip; it was `idle` before 2026-11-26) while it has been resting since at most 60 s after the marker (or before it). `resume` is left out on purpose: a resumed
-  context is large and its cache is cold, so the chip is real news there. Any later work changes the stamp and ends the quiet. A question
-  (`blocked`) and `working` are never hidden. Remote machines' agents (`machine/…` addresses) are not covered. The hook commands are in README "Compact marker".
+- **Claude config variants (built 2026-11-27; owner: claude-personal recognised in its tab, another colour, resumed).**
+  Claude reports `claude-code` whatever its config dir, and its process is `claude` either way, so neither Herdr's program table
+  nor `programs.json` can tell them apart. A `SessionStart` hook (both config dirs, README "Claude config variants") labels the
+  terminal `ai_env.claude=<config dir name without the dot>` and removes the label under the default `~/.claude`.
+  `variant.js` (one copy each in `agent-list` and `tab-bar`, kept identical, test `tests/variant.test.mjs`) maps the terminals
+  that run Claude now (`program.key === "claude"`; a stale label after Claude quit is ignored) to their variant, and the
+  variant's look is the `programs.json` entry with that key from `knownAgents()` (`name`, `tile`; teal when there is none).
+  The tab icon and the agents list icon sit on that tile, the tooltip names the variant. The same entry gives the **+** menu its
+  "Claude (personal)" item (`run: ["claude-personal"]`, the shell function); being personal it lives in `ai_env/programs.local.json`,
+  merged into each home's `programs.json` by `herdr_sync.py deploy`. The hooks are in `claude-hooks.json`, merged into every Claude config dir. Not marked: the sidebar's spaces (no program icon there).
+- **Resume after a restart (built 2026-11-27; owner: automatic on window start, per profile, survives a crash; Claude Code, Codex, Qwen Code, pi, opencode, MiniMax Code (`mcode`)).**
+  herdr-core keeps a terminal (`keep`) across its own restart (a crash, a reboot, the window closed together with the core) but
+  gives it a fresh shell, so the agent in it is gone. `mods/agent-list/sessions.py` (stdlib Python, run by the mod with `exec`) fixes that:
+  - *Snapshot*, every 15 s while the window is open: for each terminal of this window's profile (owner of its space by `profiles.json`,
+    as space-tree decides; `herdr.space` or `herdr.panel-shell` label; a home without `profile.name` owns all) where an agent runs
+    (the foreground is not a shell and the program reports `status.app` or its command line names a known agent: opencode reports nothing,
+    qwen runs as `node /usr/bin/qwen` and reports `qwen-code`): `{app, argv, cwd, pid, shell_pid, session, config_dir, env, where, space, name}` (`name` = the session's manual name or null, read from
+    its harness's store as [sessions.md](sessions.md) lists them; the mod publishes them as `session.names` for the tab bar),
+    `env` = the agent's own variables of its process (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `QWEN_HOME`, `PI_CODING_AGENT_DIR`, `OPENCODE_DB`, …)
+    in `~/.config/herdr-app/ai_env/sessions/<profile>.json`. Written continuously, so a crash loses at most 15 s. A new agent
+    (quit and started again, `/clear`, another session) simply replaces the terminal's entry.
+  - *Session ids*: Claude Code — a `SessionStart` hook (every source) stores its input in `ai_env/sessions/claude/<terminal>.json`
+    (README "Resume after a restart"), used when written after the process started; else Claude's own `<config dir>/sessions/<pid>.json`.
+    `CLAUDE_CONFIG_DIR` comes from the process environment (`~/.claude-personal`). Codex — the newest interactive rollout in
+    `${CODEX_HOME:-~/.codex}/sessions/` for the cwd written since the process started (none until the first message). Qwen Code — the newest
+    `${QWEN_HOME:-~/.qwen}/projects/*/chats/<id>.jsonl` for the cwd; pi — the newest session file (`--session-dir`, `$PI_CODING_AGENT_SESSION_DIR`,
+    else `${PI_CODING_AGENT_DIR:-~/.pi/agent}/sessions`) whose header is for the cwd; opencode — the newest top-level row of its SQLite `session`
+    table for the cwd (`$OPENCODE_DB`, else `${XDG_DATA_HOME:-~/.local/share}/opencode/opencode.db`, read-only); MiniMax Code — the newest top-level
+    row of `local_runtime_sessions` for the cwd (`${MINIMAX_DATA_DIR:-${MAVIS_DATA_DIR:-~/.minimax}}/v2/sqlite/runtime-state.sqlite`, read-only). Always only what was written
+    since the process started. Other agents: no id.
+  - *Restore*, 3 s after the window starts, before the first snapshot: an entry is resumed when its terminal is live, a shell runs there and
+    that shell is **another process** than the agent's (`shell_pid`): the core restarted it. The same shell means the owner quit the agent,
+    so nothing happens; a running agent or another program is left alone. The line goes in with `hc send`:
+    `cd <cwd> && [<its env>] bash -ic 'exec "$0" "$@"' <agent> <its flags> <resume>` (the bash wrapper, `PROJECT_ENV`, added 2026-11-29: `~/.bashrc` loads the project's `.env`, README "Project .env") with `claude … --resume <id>` (no transcript = fresh), `codex resume <id>`,
+    `qwen … --resume <id>`, `pi … --session <id>`, `opencode … --session <id>`, `mcode … --session <id>` (session-choosing flags dropped, `node <script>` becomes the
+    agent's command; the table is `AGENTS` in sessions.py), any other agent its own argv (fresh). It waits up to 60 s for the core and the shells. A claim file
+    (`sessions/claims/<terminal>-<shell pid>`) makes one window the only sender. A toast lists what was resumed.
+  - Until the agent is back, the snapshot keeps an entry whose terminal shows a new shell, so a second crash right after a restore loses nothing.
+  - Limits: two agents of the same kind (other than Claude) in one folder can swap ids; non-reporting programs (vim, servers) are not restored.
+- **After a manual `/compact`, `/clear` or a new session an agent is quiet (built; `/clear` and new sessions added 2026-11-26; manual only and replies kept 2026-11-27).** A compacted or fresh context is small, so a cold
+  prompt cache costs next to nothing (a reused terminal keeps its old `since`, so without this a new session showed the red chip at once).
+  A `PostCompact` hook and a `SessionStart` hook with matcher `startup|clear` of Claude Code write the epoch seconds to `~/.config/herdr-app/ai_env/compacted/<HC_TERMINAL_ID>` (the terminal id the hook inherits; an agent's `address` is that bare id
+  for terminals on this computer). The `PostCompact` hook writes only when its stdin JSON says `"trigger": "manual"` (Claude Code's field, `manual` for `/compact`, `auto` for auto-compaction and idle compaction).
+  **Why manual only:** an auto-compaction happens in the middle of a running task; the agent goes on working and its reply right after is news, not a fresh start
+  (seen 2026-11-27: a session replied 11 s after an auto-compact marker and was shown asleep, with no hourglass and later no chip).
+  `space-tree` reads the folder every 30 s (one `exec`, never from render) and `publishState` (`agent-state.js`, `quietAfterCompact`) covers an agent
+  that has been resting since at most 60 s after the marker (or before it). **The marker only silences the cache chip and never hides an unseen reply:** a covered `done` (finished while the owner
+  was not looking) stays `done` (hourglass) with no cache chip, even past 40 min; a covered `idle` (already seen) is published as `sleeping` (a light blue empty ring (`t.accent`), no chip; it was `idle` before 2026-11-26).
+  `resume` is left out on purpose: a resumed context is large and its cache is cold, so the chip is real news there. Any later work changes the stamp and ends the quiet. A question
+  (`blocked`) and `working` are never touched. Remote machines' agents (`machine/…` addresses) are not covered. The hook commands are in [`claude-hooks.json`](../claude-hooks.json) (README "Compact marker"; test `tests/claude_hooks_test.py`).
 
 ### Data flow
 
@@ -166,9 +209,14 @@ Deviations from the design, and why:
   minutes advance. `render` reads, never writes (except the pruning it already did). Only this mod writes both keys; `tab-bar` only reads `agent.state`.
 - **Marks** (`stateGlyph`, `cacheChip`, `stateMarks`, `stateColor` — one block with a "copy verbatim into tab-bar" banner): in a space row, after the git tail, one mark per
   agent (`agents()` entries with `program.agent` in that space, any tab), at most 6 then `+n`; the row height is unchanged. Asks pulse via `.loop("opacity")`.
-  Machine, group and Ungrouped headers show the aggregate of their spaces: the most urgent interaction (asks > waits > working) **and**, beside it, the cache chip of the
+  A **folded** machine or group header shows the aggregate of its spaces: the most urgent interaction (asks > waits > working) **and**, beside it, the cache chip of the
   agent that has been silent longest — a superset of "cache chip > asks > …", so an ask is never hidden behind a chip. A header stays quiet while all it holds is idle
-  with no chip. Rail: machine, group and space marks are tinted by the aggregate (cache red > blue (asks) > yellow (working, waits) > dim).
+  with no chip. Rail: space cells carry their own dot; a folded machine or group mark is tinted by the aggregate (cache red > blue (asks) > yellow (working, waits) > dim).
+  - **Header marks only while folded (owner, 2026-11-27; built).** An expanded machine, group or Ungrouped header draws no status mark and, on the rail, no tint;
+    the mark comes back as soon as the header is folded. Ungrouped never folds, so it never shows one. Space rows and rail space cells are unchanged.
+    Why: an expanded "AI Tools" group showed a working spinner on its header, which duplicated the space row right below it and read as one more agent
+    somewhere that was being missed. Code: `headerState(aggregate, folded)` in `agent-state.js` (the machine's fold is `machines.folded`, a group's is
+    its `folded` in `space.groups`); covered by `tests/agent-state.test.mjs`.
 - **Not built, dropped**: `±N` changed files, "Move to group" overlay, cache sound (phase 3).
 
 Deviations from the design, and why:
@@ -176,6 +224,7 @@ Deviations from the design, and why:
   state; the thresholds are checked on every tick, so the chip appears within a quarter of a second of the 40th minute.
 - **The aggregate keeps the interaction glyph beside the chip** (see above) instead of letting the chip replace it.
 - **Idle aggregates are not drawn** on machine / group headers (a mark on every header is noise); a space row always shows its agents, idle ones as yellow hourglasses.
+- **No aggregate on an expanded header** (owner, 2026-11-27): only a folded machine / group header shows one, so a mark is never drawn twice (header and row).
 - **Not verified on the running app** (the owner works in it): the group drag itself (press, hover, drop, no fold after a drag), and a real `blocked` / `done` / 47 min
   agent. The glyphs, chips and aggregates were seen in a screenshot of a temporary build that fed fake states to the render (reverted); the state rules by the node test.
 
@@ -186,6 +235,53 @@ Deviations from the design, and why:
 3. Physical worktree reordering of `ordered()` dropped in favour of visual nesting — accepted.
 4. Transcripts in Herdr terminals: no action; the earlier inheritance of `CLAUDE_CODE_CHILD_SESSION` was a one-off (Herdr was started once from inside a Claude session). Not needed for this design either.
 5. The status line is not touched.
+
+## Working folder of a space (accepted 2026-11-27, built 2026-11-27)
+
+Owner's model: one space = one folder (one repo). Another repo is another space. Herdr's own state is used, with no copy of ours (see
+[../AGENTS.md](../AGENTS.md) "Herdr's own state first"). Not yet checked on the running app (built and `herdr-app check`ed only).
+
+- **The working folder `W(space)`** is `space.folder` (Herdr's "where its new terminals start", set only by `space.new {folder}`).
+  If that is empty or the home folder, `W` is the live folder of the terminal Herdr shows first (the first pane of `tabs[0]`), taken
+  at its git toplevel when it is in a repo. That is the terminal Herdr itself names the space after and takes `space.branch` from.
+  Nothing is stored.
+  - Code: `working-folder.js`, one pure function `workingFolder(space, panes, home)` → `{cwd, on}` (`on` = `space.machine`), plus
+    `fromTerminal(space, home)` (whether `W` came from the terminal) and `workingRoot(space, panes, home, exec)`, which takes a
+    terminal's folder at its git toplevel (`git rev-parse --show-toplevel` on the space's machine; `exec` is passed in, so the file
+    has no Herdr import). A folder the space was made with stays as chosen, even inside a repo; no repo or a machine away leaves
+    the folder as it is.
+  - "First pane of `tabs[0]`" is its first terminal pane in `panes()` order. A first tab with no terminal (a mod tab) gives way to
+    the first terminal of the other tabs; with no terminal at all, `W` is `space.folder` itself (home). Home is this computer's
+    `home()` (or `~`); a remote space made in that machine's home counts as a chosen folder, because its home is not known without
+    asking that machine.
+- **Initialised at creation.** Every "New space" in `space-tree` (the machine row's `+`, the empty machine's "New space here", the
+  header's `+`):
+  - first asks for the folder with `pickFolder({prompt: "Create space"})`;
+  - then runs `space.new {folder, machine: ""}`;
+  - cancelling the picker creates nothing.
+  A space Herdr created another way (its own keys, `hc`, the tab bar's menu) gets whatever Herdr chose, and the fallback above
+  covers the home case.
+- **Who uses `W`:**
+  - the status bar's git block (`workingFolder`: git status works from any subfolder);
+  - Changes (`workingFolder`, then its own `rev-parse`) and Files (`workingRoot`). They always show `W` (owner's choice b: no
+    following the focused pane or a dock terminal into another folder). Files' "follow pane" button is now "back" (to `W`);
+  - the Sessions panel's "This folder" (`workingRoot`; a remote space has none: sessions are this computer's);
+  - the dock: a new dock terminal starts in `W`, and the `cd` button goes to `W` (`workingRoot`).
+
+  The file is copied verbatim into each of these mods (mod folders cannot import each other): `mods/{status-bar,git-panel,
+  file-panel,session-panel,panel-shell}/working-folder.js`, marked "copy of workingFolder — keep identical".
+  `tests/working-folder.test.mjs` checks that the copies are identical and tests the functions.
+- **Deviations from the design:**
+  - *No default folder in the picker.* Herdr's `pickFolder` takes only `{prompt}`, so it cannot start at the focused terminal's
+    folder; it opens where the system picker opens.
+  - *No picker for another machine.* `pickFolder` browses this computer only. The machine row's `+` of a remote machine, and the
+    header's `+` while a space of another machine is active, create the space as before, without a folder (`W` then comes from
+    the fallback). If the picker itself fails, the space is also created as before.
+  - *The tab bar's `+`* opens `add-menu`, our clone of the shipped `new-menu`: its new tabs get `folder: W` and its "New space"
+    asks for the folder first ([central-window.md](central-window.md#our-own--menu-accepted-2026-11-27-built-2026-11-27), built 2026-11-27).
+  - `panel-shell.addrs` now has no reader (nothing follows focus any more); panel-shell still writes it. Dropping the key is open.
+- **Changing it later** is not built. Herdr has no command for it. A "Recreate space in folder…" (a new `space.new {folder,
+  name}`, its terminals adopted with `hc label <t> herdr.space=… herdr.tab=…`, the old space closed) is an idea to verify first.
 
 ## Gotchas (this area)
 

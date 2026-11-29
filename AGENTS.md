@@ -23,7 +23,7 @@ own docs: [harness-status-line/AGENTS.md](harness-status-line/AGENTS.md) (then i
 - **No secrets.** Only fragments the owner wrote go in, never whole configs (they hold API keys and
   tokens). Do not read credential files (`~/.claude/.credentials.json`, IDE lock files).
 - **No raw or runtime data.** Logs, transcripts, collected histories, caches, analysis outputs and
-  backups stay on the machine (`~/.local/state/…`); each component's `.gitignore` blocks them.
+  backups stay on the machine (`~/.local/state/…`; Herdr's, in one folder `~/.config/herdr-app/ai_env/`); each component's `.gitignore` blocks them.
 - **Do not touch session transcripts or harness logs** (read-only, test on copies or with a fake home).
 - **Test without hitting the live setup**: `--dry-run`, or the component's home override pointing at a
   copy in a scratch folder. Clean up after tests.
@@ -52,13 +52,17 @@ own docs: [harness-status-line/AGENTS.md](harness-status-line/AGENTS.md) (then i
 ## Map
 | Path | Role |
 |---|---|
-| `harness-status-line/` | status lines of Claude Code / Qwen Code / Codex / MiniMax Code + the shared analyzer (`statusline-analyze.py`, cron `--collect`); sync: `harness_status_line.py` |
-| `ade/herdr/mods/{git-panel,file-panel,panel-shell,panel-tabs,tab-bar,status-bar,space-tree,agent-list,sidebar-chrome}/` | Herdr mods → `~/.config/herdr-app/mods/` |
-| `ade/herdr/AGENTS.md`, `ade/herdr/docs/{left-panel,central-window,right-panel}.md` | how to design Herdr changes + per-area design docs (left panel: machine → group → space, agent-state marks and the red cache chip after 40 min without a reply — *built* in the sidebar and the tab bar; the changed-files count already comes from Herdr, phase 3 (`±N`, "Move to group", sound) is dropped; tab bar: status marks and quick rename by the icon) |
+| `harness-status-line/` | status lines of Claude Code / Qwen Code / Codex / MiniMax Code + the shared analyzer (`statusline-analyze.py`, `--collect` started by the status lines); sync: `harness_status_line.py` |
+| `ade/herdr/mods/{git-panel,file-panel,session-panel,panel-shell,panel-tabs,tab-bar,add-menu,pane-header,status-bar,space-tree,agent-list,sidebar-chrome}/` | Herdr mods → `~/.config/herdr-app/mods/` |
+| `ade/herdr/AGENTS.md`, `ade/herdr/docs/{left-panel,central-window,right-panel}.md` | how to design Herdr changes + per-area design docs (left panel: machine → group → space, agent-state marks and the red cache chip after 40 min without a reply — *built* in the sidebar and the tab bar; the changed-files count already comes from Herdr, phase 3 (`±N`, "Move to group", sound) is dropped; tab bar: status marks and quick rename by the icon; two tabs side by side in the main area) |
 | `ade/herdr/layouts/my-main.json` | the Herdr layout using them → `~/.config/herdr-app/layouts/` |
+| `ade/herdr/programs.json`, `ade/herdr/program-icons/` | Herdr program table additions (Qwen Code) for the + menu → every profile home, merged with the owner's personal `ai_env/programs.local.json` |
+| `ade/herdr/claude-hooks.json` | the Claude Code hooks of the Herdr component (compact marker, session record, config-variant label) → merged into every `~/.claude*/settings.json` by `herdr_sync.py deploy` |
+| `ade/herdr/keys.json` | the component's key bindings (search in a terminal and in Files, save in Files) → merged into every profile home's `keys.json` by `herdr_sync.py deploy` (missing keys added, the owner's own bindings kept and reported) |
+| `ade/herdr/bashrc.sh` | the `~/.bashrc` block that loads a project's `.env` (agents from the + menu, restore and the Sessions panel start through `bash -ic` to get it) → kept between its marker lines by `herdr_sync.py deploy` |
 | `ade/herdr/themes/ai-env.json` | the Herdr theme the layout uses (graphite, grey right panel) → `~/.config/herdr-app/themes/` |
 | `ade/herdr/herdr_sync.py` | Herdr sync (keeps the dock's run-time part of the layout; never uses `layout.set`) |
-| `ade/herdr/herdr_profile.py` | Herdr profiles: one window per profile with its own spaces, groups and theme (portable launcher; profile names, colours and labels come from a local file `~/.config/ai_env/herdr-profiles.json`, template `ade/herdr/profiles.example.json`; the filter is in `mods/space-tree`); design `ade/herdr/docs/profiles.md`, usage `ade/herdr/README.md` "How to use", tests `ade/herdr/tests/herdr_profile_test.py` and `profile-filter.test.mjs` |
+| `ade/herdr/herdr_profile.py` | Herdr profiles: one window per profile with its own spaces, groups and theme (portable launcher; the profiles are folders on disk marked by `profile.color`/`profile.name`/`profile.label`, created with `herdr_profile.py new`; the filter is in `mods/space-tree`); design `ade/herdr/docs/profiles.md`, usage `ade/herdr/README.md` "How to use", tests `ade/herdr/tests/herdr_profile_test.py` and `profile-filter.test.mjs` |
 | `ade/herdr/herdr_transfer.py` | Herdr export / import to another machine (mods, layout, settings, keys, groups, spaces; private bundle outside the repo); design `ade/herdr/docs/transfer.md`, tests `ade/herdr/tests/herdr_transfer_test.py` |
 
 ## Dev layer — akmon (developing the project)

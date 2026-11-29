@@ -1,0 +1,45 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup|clear",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -z \"${HC_TERMINAL_ID-}\" ] || { d=\"$HOME/.config/herdr-app/ai_env/compacted\"; mkdir -p \"$d\" && date +%s > \"$d/$HC_TERMINAL_ID\"; }",
+            "timeout": 10
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "timeout": 10,
+            "command": "[ -z \"${HC_TERMINAL_ID-}\" ] || { d=\"$HOME/.config/herdr-app/ai_env/sessions/claude\"; mkdir -p \"$d\" && cat > \"$d/$HC_TERMINAL_ID.json.tmp\" && mv -f \"$d/$HC_TERMINAL_ID.json.tmp\" \"$d/$HC_TERMINAL_ID.json\"; }"
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "timeout": 10,
+            "command": "[ -z \"${HC_TERMINAL_ID-}\" ] || ! command -v hc >/dev/null 2>&1 || { v=; [ -z \"${CLAUDE_CONFIG_DIR-}\" ] || v=$(basename \"$CLAUDE_CONFIG_DIR\" | sed \"s/^\\.//\"); hc label \"$HC_TERMINAL_ID\" \"ai_env.claude=$v\" >/dev/null 2>&1; true; }"
+          }
+        ]
+      }
+    ],
+    "PostCompact": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -z \"${HC_TERMINAL_ID-}\" ] || ! grep '\"trigger\"[[:space:]]*:[[:space:]]*\"manual\"' >/dev/null || { d=\"$HOME/.config/herdr-app/ai_env/compacted\"; mkdir -p \"$d\" && date +%s > \"$d/$HC_TERMINAL_ID\"; }",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}
