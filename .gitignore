@@ -14,6 +14,9 @@ _aitna/.local/
 *.env
 !*.env.example
 
+# the private-terms sweep list (AGENTS.md "No personal identifiers") — machine-local, never committed
+.privacy-terms
+
 # dev-layer venv (provisioned only when the project has no Python environment)
 _aitna/.venv/
 

@@ -9,7 +9,7 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle, InputState, Input } from "gpui-base";
 import { spaces, machines, panes, agents, run, openOverlay, exec, hc, theme, shared, setShared, watchFolder, window, layout, checking, nextCommand, home, appHome, readTextFile, writeTextFile, setWindowTitle, pickFolder } from "herdr";
-import { trackSince, publishState, worstOf, headerState } from "./agent-state.js";
+import { trackSince, publishState, worstOf, headerState, autoCompactCommand, trackAutoSent } from "./agent-state.js";
 import { parseProfiles, validProfilesText, visibleSpaces, claimable, withClaims, pickByIndex, pickNext } from "./profile.js";
 import { tintChrome } from "./tint.js";
 
@@ -428,6 +428,26 @@ export default class Spaces extends View {
     if (changed) setShared(SINCE, since);
     const state = publishState(since, list, now, this.compacted);
     if (JSON.stringify(state) !== JSON.stringify(shared(STATE) ?? null)) setShared(STATE, state);
+    this.autoCompact(list, since, now);
+  }
+
+  // 5 min before the prompt cache expires, a resting agent gets /compact (/compress for Qwen), at most once until the owner prompts the agent again (the compact's own working stretch does not count). Only the
+  // agents of the spaces this window owns (every profile window runs this mod), never from a check run.
+  autoCompact(list, since, now) {
+    if (checking() || !this.loaded) return;
+    const owned = shared("space.owned");
+    this.autoSent ??= {};
+    for (const a of list) {
+      if (owned && !owned.includes(a.space)) continue;
+      const at = since[a.address]?.at;
+      if (!Number.isFinite(at)) continue;
+      const tracked = trackAutoSent(this.autoSent[a.address], a.status, at);
+      if (tracked) this.autoSent[a.address] = tracked; else delete this.autoSent[a.address];
+      const command = autoCompactCommand(a, at, now, this.compacted[a.address], this.autoSent[a.address]);
+      if (!command) continue;
+      this.autoSent[a.address] = { works: 0, last: null };
+      hc(["send", a.address, command]).catch(() => {});
+    }
   }
 
   // shared("profile.tint") = the chrome colour with the profile colour mixed in (tint.js), or null (no profile
@@ -660,7 +680,7 @@ export default class Spaces extends View {
 
   menu(w) {
     // A popup is as tall as its items; height is only the most.
-    openOverlay({ mod: "menu", kind: "popup", width: 200, height: 260, props: { tab: "space", target: { id: w.id } } });
+    openOverlay({ mod: "space-menu", kind: "popup", width: 200, height: 260, props: { tab: "space", target: { id: w.id } } });
   }
 
   // The visible spaces (this render's `view`) in Herdr's order, without those still waiting for their git: a new
@@ -879,6 +899,12 @@ export default class Spaces extends View {
         .child(div().text_size(11).text_color(t.blocked).child("needs a login: run"))
         .child(h_flex().gap(5).items_center()
           .child(div().flex_1().min_w(0).truncate().tooltip(login).text_size(11).text_color(t.muted).child(login))
+          .child(div().id(`machine-login-run-${m}`).flex_none().px(5).py(2).rounded(4)
+            .text_size(11).text_color(t.foreground).bg(t.raised).cursor_pointer().hover(s => s.bg(t.hover))
+            .tooltip(`Open a terminal here and run ${login}`)
+            // The login asks for a password or code, so it runs in a terminal tab on this computer (a remote space's tab would run it on the machine itself).
+            .on_click((_e, cx) => { cx.stop_propagation(); const local = spaces().find(s => !s.machine); run("tab.new", { name: `login ${m}`, ...(local ? { space: local.id } : {}), argv: ["hc", "machine", "login", m] }); })
+            .child("Log in"))
           .child(div().id(`machine-login-copy-${m}`).flex_none().px(5).py(2).rounded(4)
             .text_size(11).text_color(t.foreground).bg(t.raised).cursor_pointer().hover(s => s.bg(t.hover))
             .on_click((_e, cx) => { cx.stop_propagation(); cx.write_to_clipboard(login); this.copiedLogin = login; cx.notify(); })

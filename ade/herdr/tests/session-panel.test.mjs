@@ -158,7 +158,7 @@ const tree = folderTree([
 const shape = (nodes) => nodes.map((n) => [n.label, n.key, n.count, n.newest, n.sessions.map((s) => s.id), shape(n.children)]);
 assert.deepEqual(shape(tree), [
   ["~/workspace/acme/app", "~/workspace/acme/app", 3, 90, [], [
-    ["provider", "~/workspace/acme/app/alpha", 2, 90, ["q3", "q1"], []],
+    ["alpha", "~/workspace/acme/app/alpha", 2, 90, ["q3", "q1"], []],
     ["beta", "~/workspace/acme/app/beta", 1, 70, ["q2"], []],
   ]],
   ["/opt/tool", "/opt/tool", 1, 10, ["o1"], []],
@@ -169,9 +169,9 @@ assert.deepEqual(shape(folderTree([at("a", "/h/w", 2), at("b", "/h/w/sub", 1)], 
   [["~/w", "~/w", 2, 2, ["a"], [["sub", "~/w/sub", 1, 1, ["b"], []]]]]);
 assert.deepEqual(folderTree([], "/h"), []);
 // Rows of the tree: only open folders list their contents; a folder's sessions come before its subfolders.
-const rows = flattenTree(tree, (node, depth) => depth === 0 || node.label === "provider");
+const rows = flattenTree(tree, (node, depth) => depth === 0 || node.label === "alpha");
 assert.deepEqual(rows.map((r) => [r.kind, r.kind === "folder" ? r.node.label : r.session.id, r.depth]), [
-  ["folder", "~/workspace/acme/app", 0], ["folder", "provider", 1], ["session", "q3", 2], ["session", "q1", 2],
+  ["folder", "~/workspace/acme/app", 0], ["folder", "alpha", 1], ["session", "q3", 2], ["session", "q1", 2],
   ["folder", "beta", 1],
   ["folder", "/opt/tool", 0], ["session", "o1", 1],
   ["folder", "(unknown folder)", 0], ["session", "u1", 1],

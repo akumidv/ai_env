@@ -91,3 +91,28 @@ export function worstOf(states) {
 export function headerState(aggregate, folded) {
   return folded ? aggregate : null;
 }
+
+// Auto-compact before the prompt cache runs out: a resting agent that has not worked for this long gets its harness's
+// compact command, so its context is small when the cache expires and the next turn is cheap. The marker the compact
+// leaves (PostCompact hook) then shows it as sleeping, not as an expired cache.
+export const AUTO_COMPACT_MS = CACHE_EXPIRED_MS - 5 * 60 * 1000;
+const COMPACT_COMMAND = { claude: "/compact", codex: "/compact", qwen: "/compress" };
+
+// The command to send an agent now, or null: only a local, resting (idle or done) agent of a known harness, once until the
+// owner prompts again (`sent` = an entry from `trackAutoSent`), and not one a compact marker already covers. `a` = {address, status, program}.
+export function autoCompactCommand(a, since, now, marker, sent) {
+  const command = COMPACT_COMMAND[a.program?.key];
+  if (!command || a.address.includes("/")) return null;
+  if (a.status !== "idle" && a.status !== "done") return null;
+  if (now - since < AUTO_COMPACT_MS || now - since >= CACHE_EXPIRED_MS) return null;
+  if (sent || quietAfterCompact(a.status, since, marker)) return null;
+  return command;
+}
+
+// What was sent to an agent, until the owner prompts it again. `entry` = {works, last} (undefined: nothing sent), `status` /
+// `at` = its current status and stamp. The first working stretch after the send is the compact itself; a second one is
+// a prompt of the owner, which re-arms the agent (returns undefined). Anything else keeps the entry.
+export function trackAutoSent(entry, status, at) {
+  if (!entry || status !== "working" || entry.last === at) return entry;
+  return entry.works >= 1 ? undefined : { works: entry.works + 1, last: at };
+}

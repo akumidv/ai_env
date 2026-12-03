@@ -5,21 +5,30 @@
 // History (commits, unpushed marks, commit diff) and Branches (worktrees, local branches).
 // A right-click on a file, branch or commit opens the copy menu (copy-menu.js, a copy of file-panel's):
 // this mod again, as a popup with props {menu}. The opened commit's hash, subject and message are selectable.
+// The sparkle button's harness menu (hold or right-click) is this mod again too, props {aiMenu, token}; its pick
+// comes back through shared "git-panel.commit-ai" {harness, token, at}.
 import { View, div, list, svg, PathBuilder } from "gpui-kit";
 import { v_flex, h_flex, TextareaState, Textarea, InputState, Input, Scrollbar, TextView } from "gpui-base";
 import { spaces, panes, exec, readTextFile, watchFolder, theme, settings, window, run, nextCommand, shared, setShared, home, checking, props, openOverlay, closeOverlay } from "herdr";
 import { MENU_WIDTH, MENU_PAD, MENU_TITLE_H, MENU_ROW_H, pathMenu, branchMenu, commitMenu, joinPath, subjectOf, htmlText, hasItems, menuHeight } from "./copy-menu.js";
-import { SPLIT, MIN_PANE, withoutOldKeys, savedShare, collapsedSide, foldAfter, listHeight, startDrag, dragHeight, dragShare } from "./split.js";
+import { MIN_PANE, withoutOldKeys, savedShare } from "./split.js";
 import { GIT_TIMEOUT, PULL, FETCH, pickRemote, publishArgs, branchNameProblem, actionStates, pullRefusal,
   stashTip, opTip, GONE_TIP, NO_UPSTREAM_TIP, upstreamTip, LINKED_TIP, MAIN_TIP, worktreesTip, DELETE_SHOWN, deletePlan,
   foreignUpstream, foreignTip, retrack, UNDO_COMMIT, undoState, LOCK_MIN_AGE_S, lockPath } from "./actions.js";
 import { QUICK, FILTER_FROM, basePref, resolvePick, sameRef, remoteNames, pickerItems, compareLabels } from "./compare.js";
 import { fileSections, defaultOpen, toggled, foldAll, sectionItems, sectionOfKey } from "./sections.js";
 import { workingFolder } from "./working-folder.js";
+import { AI_TIMEOUT, PROMPT_FILE, DETECT_ARGV, promptText, aiState, aiArgv, aiResult, aiError, installedHarnesses, harnessPref,
+  chooseHarness, isHold, harnessMenu } from "./commit-ai.js";
 
 // Reads write nothing under .git (no index refresh or lock, no fsmonitor cookie).
 const READ = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false", "-c", "color.ui=false", "-c", "core.quotepath=false"];
 const DIFF = ["--no-color", "--no-ext-diff", "--no-textconv", "--no-renames"];
+// A section builds at most SECTION_ROWS rows at once (+ SECTION_ROWS per "Show more"): ~600 rows with their buttons in one
+// render gave "This view can't be rendered". The rows carry handlers, so a virtual list cannot take them.
+const SECTION_ROWS = 150;
+// A diff nobody touched (pointer, wheel, keys, a pick) for this long is hidden: the file's diff area closes like its × does.
+const IDLE_HIDE_MS = 5 * 60 * 1000;
 const MAX_ROWS = 6000, MAX_LINE = 3000, MAX_FILES = 2000, POLL = 5000;
 
 // The active space's working folder (working-folder.js, docs/left-panel.md "Working folder of a space"): the panel always
@@ -52,6 +61,27 @@ function openCopyMenu(menu, _event, extra = {}) {
 // A right-button handler that opens the menu `make()` builds (nothing when it builds none).
 const copyOn = (make) => (e, cx) => { cx.stop_propagation(); const m = make(); if (m) openCopyMenu(m, e); };
 
+// The harness menu of the sparkle button (commit-ai.js harnessMenu) as this mod's popup, at the pointer. `token` ties
+// the pick to the panel copy that opened it (shared "git-panel.commit-ai" {harness, token, at}, taken by takeRequest()).
+function openHarnessMenu(menu, token) {
+  openOverlay({ mod: "git-panel", kind: "popup", width: MENU_WIDTH, height: menuHeight(menu), at: "pointer", props: { aiMenu: menu, token } });
+}
+
+// The popup copy for the harness menu: a check at the current harness; a click asks the panel to run the picked one.
+function harnessMenuView(menu, token, t, handle) {
+  const close = () => closeOverlay(props()?.overlay);
+  return v_flex().id("ai-menu").track_focus(handle).w_full().p(MENU_PAD).bg(t.popover).text_size(12.8)
+    .on_key_down((e) => { if (e.key === "escape") close(); })
+    .children(menu.groups.flatMap((g) => [
+      div().h(MENU_TITLE_H).flex_none().px(8).flex().items_center().text_size(11).text_color(t.dim).child(g.title),
+      ...g.items.map((it) => h_flex().id(`ai-${it.id}`).h(MENU_ROW_H).flex_none().px(8).gap(6).rounded(7).items_center().cursor_pointer()
+        .text_color(t.foreground).hover((s) => s.bg(t.hover))
+        .on_click(() => { setShared("git-panel.commit-ai", { harness: it.id, token, at: Date.now() }); close(); })
+        .child(div().w(12).flex_none().text_color(t.accent).child(it.checked ? "✓" : ""))
+        .child(div().flex_1().min_w(0).truncate().child(it.label))),
+    ]));
+}
+
 // The popup copy of this mod: group titles, one row per item; a click copies the item's text and closes.
 function copyMenuView(menu, t, handle) {
   const close = () => closeOverlay(props()?.overlay);
@@ -70,13 +100,12 @@ const PREFS = "git-panel.prefs";
 function loadPrefs() {
   let p = {};
   try { p = JSON.parse(localStorage.getItem(PREFS) || "{}") ?? {}; } catch { p = {}; }
-  return { size: 12, wrap: true, mode: "auto", tab: "changes", tree: true, ...withoutOldKeys(p), base: basePref(p.base) };
+  return { size: 12, wrap: true, mode: "auto", tab: "changes", tree: true, ...withoutOldKeys(p), base: basePref(p.base), commitAi: harnessPref(p.commitAi) };
 }
-const DIVIDER_H = 16; // the list / diff divider (split.js): a 1 px line to grab and the ▲ / ▼ chevrons, as in Files
+const DIVIDER_H = 16; // the list / diff divider (split.js):
 const MESSAGE_H = 120; // the opened commit's message box: about 7 lines, then it scrolls by itself
 const hhmm = () => new Date().toTimeString().slice(0, 5);
 // What each view's divider names in its tooltips: [the list, what is below it].
-const SIDE_NAMES = { files: ["file list", "diff"], history: ["log", "commit"], compare: ["commit list", "diff"] };
 
 // Unified diff → rows. `single`: one file, its header is not shown.
 function parseDiff(text, single) {
@@ -186,6 +215,7 @@ function layoutGraph(log) {
 
 export default class GitPanel extends View {
   init(_props, cx) {
+    if (props()?.aiMenu) { this.menuFocus = cx.focus_handle(); this.menuFocus.focus(); return; }
     if (props()?.menu) {
       this.menu = props().menu;
       this.menuFocus = cx.focus_handle(); this.menuFocus.focus();
@@ -193,8 +223,8 @@ export default class GitPanel extends View {
       return;
     }
     this.prefs = loadPrefs();
-    this.w = 400; this.h = 800; this.collapsed = {}; this.diffGen = 0;
-    this.sizes = {}; this.drag = null; // laid-out heights by element id; the divider being dragged
+    this.w = 400; this.h = 800; this.collapsed = {}; this.shown = {}; this.activeAt = Date.now(); this.diffGen = 0;
+    this.sizes = {}; this.maxDiff = false; // laid-out heights by element id; the Changes diff shown over the whole panel
     // A multi-line message, as in VS Code: Enter adds a line (the field grows to 3 rows, then scrolls),
     // Ctrl+Enter (Cmd+Enter on macOS) commits.
     this.input = TextareaState.new({ placeholder: "Message (Ctrl+Enter to commit)" });
@@ -220,6 +250,9 @@ export default class GitPanel extends View {
     this.input.on("focus", (_e, cx) => { this.typing = true; cx.notify(); });
     this.input.on("blur", (_e, cx) => { this.typing = false; cx.notify(); });
     this.handledOpen = shared("git-panel.open")?.at ?? 0; // requests older than this start are not replayed
+    // The sparkle button: the harnesses found per machine ("" = here; an array, or null while detecting), a press of
+    // the button {at} (a hold opens the harness menu), the open menu's token (its pick comes back through shared state).
+    this.harnesses = new Map(); this.aiPress = null; this.aiMenuToken = null;
     this.want = null; // {path, on} of a file Files asked for, applied when the lists are loaded
     this.refresh(cx, true);
     cx.timer.every(1000, (cx) => this.tick(cx));
@@ -239,6 +272,7 @@ export default class GitPanel extends View {
   // shared "git-panel.open" (written by file-panel): show this file's diff in Changes. The newest `at` wins;
   // refresh() applies `want` once the lists are loaded (the file may sit in another repo or have no changes).
   takeRequest(cx) {
+    this.takeHarnessPick(cx);
     const req = shared("git-panel.open");
     if (checking() || !(req?.at > this.handledOpen) || typeof req.path !== "string") return;
     this.handledOpen = req.at;
@@ -269,9 +303,9 @@ export default class GitPanel extends View {
   }
 
   reset() {
-    this.ctxKey = key(); this.repo = null; this.error = null; this.note = null; this.confirm = null;
+    this.ctxKey = key(); this.shown = {}; this.repo = null; this.error = null; this.note = null; this.confirm = null;
     this.conflicts = []; this.staged = []; this.unstaged = []; this.limited = false;
-    this.sel = null; this.closed = false; this.diff = []; this.diffGen++; this.diffNote = null;
+    this.sel = null; this.closed = false; this.maxDiff = false; this.diff = []; this.diffGen++; this.diffNote = null;
     this.log = null; this.logOid = null; this.commitSel = null; this.commitInfo = null; this.commitDiff = []; this.commitNote = null;
     this.branches = null; this.worktreeDirty = {}; this.cmp = null; this.brSel = null; this.base = null; this.vsCache = new Map();
     this.pendingDelete = null; // {name, worktree, base, commits, total} while a delete's confirmation block is open
@@ -280,6 +314,7 @@ export default class GitPanel extends View {
     this.lastCommit = null; // the panel's last commit {root, oid, short, subject, message, rootCommit} for its undo line (not saved)
     this.naming = false; this.commitFold = null; // the opened commit's file sections {sections, open} (not saved)
     this.loading = false; this.again = false; this.dirtyAt = 0; this.nextPoll = 0;
+    this.generating = null; // the harness run writing the message ({harness}: its token), dropped with the repo it was for
     this.watching?.pending?.cancel?.(); this.watching = null;
   }
 
@@ -299,8 +334,9 @@ export default class GitPanel extends View {
 
   tick(cx) {
     if (key() !== this.ctxKey) return this.refresh(cx, true);
-    if (window()?.active === false || this.loading || this.busy) return;
     const now = Date.now();
+    if (this.sel && now - this.activeAt > IDLE_HIDE_MS) this.closeDiff(cx); // the window's time in the background counts
+    if (window()?.active === false || this.loading || this.busy) return;
     if ((this.dirtyAt && now >= this.dirtyAt) || now >= this.nextPoll) this.refresh(cx);
   }
 
@@ -678,7 +714,6 @@ export default class GitPanel extends View {
     const c = this.cmp;
     if (!c) return;
     const same = c.fileSel?.hash === x.hash && c.fileSel?.path === path;
-    if (this.expandDiff("compare") && same) { cx.notify(); return; }
     if (same) { c.fileSel = null; this.diffGen++; cx.notify(); return; }
     c.fileSel = { hash: x.hash, h: x.h, path }; c.fileDiff = []; c.fileNote = "Loading…"; this.diffGen++;
     const repo = this.repo, k = this.ctxKey, sel = c.fileSel;
@@ -877,6 +912,87 @@ export default class GitPanel extends View {
     }, { bypass: this.allowTerms });
   }
 
+  // The harnesses installed on the repo's machine (commit-ai.js installedHarnesses), detected once per machine while
+  // the panel lives; null while detecting or when the detection failed (a click then runs the remembered one).
+  installed() {
+    const on = this.repo?.on ?? null, found = this.harnesses.get(on ?? "");
+    return Array.isArray(found) ? found : null;
+  }
+
+  detectHarnesses(cx) {
+    const on = this.repo?.on ?? null, at = on ?? "";
+    if (!this.repo || this.harnesses.has(at) || checking()) return;
+    this.harnesses.set(at, null);
+    cx.spawn(async (cx) => {
+      try {
+        const r = await exec("bash", DETECT_ARGV, { on, timeout: 15000 });
+        this.harnesses.set(at, installedHarnesses(r.stdout));
+      } catch { this.harnesses.delete(at); return; } // unreachable machine: the next render tries again
+      cx.notify();
+    });
+  }
+
+  // The harness a click runs: the remembered one (prefs.commitAi), else the first installed.
+  harness() { return chooseHarness(this.prefs.commitAi, this.installed()); }
+
+  // The sparkle button's release: a hold (≥ HOLD_MS since the press) opens the harness menu when there is one,
+  // anything else runs the current harness. A right-click opens the menu (nothing without one).
+  releaseAi(cx) {
+    const press = this.aiPress; this.aiPress = null;
+    if (!press) return;
+    if (isHold(press.at, Date.now()) && this.openAiMenu()) return;
+    this.writeMessage(cx);
+  }
+
+  openAiMenu() {
+    const menu = harnessMenu(this.installed(), this.prefs.commitAi);
+    if (!menu || !aiState(this, this.aiFlags()).enabled) return false;
+    this.aiMenuToken = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    openHarnessMenu(menu, this.aiMenuToken);
+    return true;
+  }
+
+  // The harness menu's pick (shared "git-panel.commit-ai", only the one this copy's menu wrote): remember it, run it.
+  takeHarnessPick(cx) {
+    const pick = shared("git-panel.commit-ai");
+    if (!this.aiMenuToken || pick?.token !== this.aiMenuToken) return;
+    this.aiMenuToken = null;
+    this.setPrefs({ commitAi: harnessPref(pick.harness) }, cx);
+    this.writeMessage(cx);
+  }
+
+  // The sparkle button: the current harness (Qwen, Claude or Codex) writes the message of what Commit would commit
+  // (commit-ai.js), on the repo's machine. The answer goes into the field only if it is still empty and the repo is
+  // the same; nothing is staged or committed.
+  writeMessage(cx) {
+    const repo = this.repo, k = this.ctxKey;
+    if (!repo || !aiState(this, this.aiFlags()).enabled) return;
+    const run = { harness: this.harness() }, staged = this.staged.length > 0, head = Boolean(repo.oid), id = run.harness;
+    this.generating = run; this.note = null; this.info = null;
+    cx.spawn(async (cx) => {
+      let out;
+      try {
+        const own = await readTextFile(home() + PROMPT_FILE).catch(() => null);
+        const r = await exec("bash", aiArgv(promptText(own), { staged, head }, id), { cwd: repo.root, on: repo.on, timeout: AI_TIMEOUT });
+        out = aiResult(r, repo.on ?? null, id);
+      } catch (e) { out = { note: aiError(e, repo.on ?? null, id) }; }
+      if (this.generating !== run) return; // the repo changed meanwhile: reset() dropped this run
+      this.generating = null;
+      if (!this.stale(k)) {
+        if (out.note) this.note = out.note;
+        else if (!this.message.trim()) { this.message = out.message; this.input.set_value(out.message); }
+      }
+      cx.notify();
+    });
+    cx.notify();
+  }
+
+  aiFlags() {
+    const installed = this.installed();
+    return { message: this.message, busy: this.busy, loading: this.loading, generating: this.generating?.harness ?? false,
+      harness: this.harness(), others: (installed?.length ?? 0) > 1 };
+  }
+
   // The undo line's click: `git reset --soft HEAD~1` after checking that HEAD is still the panel's last commit
   // (anything else moved it meanwhile → nothing is undone). The commit's changes come back staged; its message
   // returns to the field unless something new was typed there.
@@ -964,18 +1080,17 @@ export default class GitPanel extends View {
     cx.notify();
   }
 
-  // A click in a view's list while its diff is collapsed asks to see the diff: it expands it (the one thing
-  // besides the divider that does). True when it did; a click on the item already open then keeps it open.
-  expandDiff(view) {
-    if (collapsedSide(this.prefs, view) !== "diff") return false;
-    this.storePrefs({ [SPLIT[view].fold]: null });
-    return true;
+  // × in the diff's title and the idle timeout: the diff area goes away, and the first file is not picked again on refresh.
+  closeDiff(cx) {
+    this.sel = null; this.closed = true; this.confirm = null; this.note = null; this.maxDiff = false;
+    this.diff = []; this.diffNote = null; this.diffGen++;
+    cx.notify();
   }
 
   pick(group, path, cx) {
+    this.activeAt = Date.now();
     const same = this.sel?.group === group && this.sel?.path === path;
-    if (this.expandDiff("files") && same) { cx.notify(); return; }
-    this.sel = same ? null : { group, path }; this.closed = same; this.confirm = null; this.note = null;
+    this.sel = same ? null : { group, path }; this.closed = same; if (same) this.maxDiff = false; this.confirm = null; this.note = null;
     this.diff = []; this.diffNote = null; this.diffGen++;
     const k = this.ctxKey;
     if (this.sel) cx.spawn(async (cx) => { await this.loadSelected(k); cx.notify(); });
@@ -983,7 +1098,6 @@ export default class GitPanel extends View {
   }
 
   pickCommit(hash, cx) {
-    if (this.expandDiff("history") && this.commitSel === hash) { cx.notify(); return; }
     this.commitSel = this.commitSel === hash ? null : hash;
     this.commitInfo = null; this.commitDiff = []; this.commitNote = null; this.commitFold = null; this.diffGen++;
     const k = this.ctxKey;
@@ -1033,10 +1147,13 @@ export default class GitPanel extends View {
 
   // A header icon button: a tinted SVG and an optional count; off = dimmed, no click, the tooltip says why;
   // busy = the spinner in its place.
-  iconButton(id, icon, t, onClick, { tip, enabled = true, busy = false, badge = null, color } = {}) {
+  // `press`: {down, up, right} handlers instead of a click (the sparkle button tells a hold from a click).
+  iconButton(id, icon, t, onClick, { tip, enabled = true, busy = false, badge = null, color, press = null } = {}) {
     const tint = enabled ? (color ?? t.muted) : t.dim;
     return h_flex().id(id).h(22).min_w(22).px(4).gap(2).flex_none().items_center().justify_center().rounded(5).text_size(10).tooltip(tip)
-      .when(enabled, e => e.cursor_pointer().hover(s => s.bg(t.hover)).on_click((_e, cx) => onClick(cx)))
+      .when(enabled, e => e.cursor_pointer().hover(s => s.bg(t.hover)))
+      .when(enabled && !press, e => e.on_click((_e, cx) => onClick(cx)))
+      .when(enabled && Boolean(press), e => e.on_mouse_down("left", press.down).on_mouse_up("left", press.up).on_mouse_down("right", press.right))
       .when(!enabled && !busy, e => e.opacity(0.55))
       .child(busy ? svg("mods/workspace-chrome/spinner.svg").size(14).text_color(t.muted).spin(900) : svg(icon).size(14).text_color(tint))
       .when(Boolean(badge), e => e.child(div().text_color(tint).child(badge)));
@@ -1130,7 +1247,15 @@ export default class GitPanel extends View {
       .on_click((_e, cx) => { this.collapsed[id] = !closed; cx.notify(); })
       .child(div().w(12).child(closed ? "›" : "⌄")).child(div().child(title.toUpperCase()))
       .child(div().px(5).rounded(8).bg(t.raised).text_size(10).child(String(files.length))).child(div().flex_1()).children(actions ?? []);
-    return [head, ...(closed ? [] : this.prefs.tree ? this.treeRows(id, files, t) : files.map(f => this.fileRow(id, f, t)))];
+    if (closed) return [head];
+    const rows = this.prefs.tree ? this.treeRows(id, files, t) : files.map(f => this.fileRow(id, f, t));
+    const limit = this.shown[id] ?? SECTION_ROWS;
+    if (rows.length <= limit) return [head, ...rows];
+    const more = h_flex().id(`more-${id}`).h(24).flex_none().px(18).items_center().rounded(5).cursor_pointer().text_size(11).text_color(t.accent)
+      .hover(s => s.bg(t.hover))
+      .on_click((_e, cx) => { this.shown[id] = limit + SECTION_ROWS; cx.notify(); })
+      .child(`Show ${Math.min(SECTION_ROWS, rows.length - limit)} more (${rows.length - limit} hidden)`);
+    return [head, ...rows.slice(0, limit), more];
   }
 
   // Files as folders, VS Code style: single-child folder chains are compacted (src/app/ui).
@@ -1187,8 +1312,9 @@ export default class GitPanel extends View {
   // ---- list / diff split ----------------------------------------------------------
 
   // The collapsed side of a view and its list's share; a drag that has moved decides both while it lasts.
-  foldOf(view) { const d = this.drag; return d?.view === view && d.moved ? null : collapsedSide(this.prefs, view); }
-  shareOf(view) { const d = this.drag; return d?.view === view && d.moved ? dragShare(d) : savedShare(this.prefs, view); }
+  // Only Changes can show its diff over the whole panel (⤢ in the diff title, this.maxDiff); no view is dragged or folded.
+  foldOf(view) { return view === "files" && this.maxDiff && this.sel ? "list" : null; }
+  shareOf(view) { return savedShare(this.prefs, view); }
 
   // A list, its divider and what is below it (the diff with its title, or the opened commit), in one column
   // measured for the drag. The two sides split the column's room by the saved share (flex grow over a zero
@@ -1200,63 +1326,14 @@ export default class GitPanel extends View {
       .when(fold !== "list", e => e.child(listEl.id(listId).flex_shrink(1).min_h(MIN_PANE)
         .when(fold === "diff", x => x.flex_1()).when(fold !== "diff", x => x.flex_basis(0).flex_grow(share))
         .on_size_change((size) => { this.sizes[listId] = size.height; })))
-      .child(this.divider(view, listId, fold, t))
+      .when(fold === null, e => e.child(this.divider(view, listId, fold, t)))
       .when(fold !== "diff", e => e.child(below.flex_shrink(1).min_h(MIN_PANE)
         .when(fold === "list", x => x.flex_1()).when(fold !== "list", x => x.flex_basis(0).flex_grow(1 - share))));
   }
 
-  // The divider under a list, as the Files divider: drag to resize, double-click for the default share;
-  // ▲ collapses the list, ▼ what is below it; with one side collapsed the other chevron brings both back
-  // and the collapsing one is dimmed.
+  // The line between a list and what is below it: fixed, not dragged.
   divider(view, listId, fold, t) {
-    const on = this.drag?.view === view;
-    return h_flex().id(`split-${view}`).h(DIVIDER_H).flex_none().px(6).gap(2).items_center().cursor_row_resize()
-      .on_mouse_down("left", (e, cx) => this.startSplit(view, listId, fold, e, cx))
-      .child(div().flex_1().h(on ? 2 : 1).bg(on ? t.accent : t.border).tooltip("Drag to resize · double-click resets"))
-      .child(this.chevron(view, "list", fold, t))
-      .child(this.chevron(view, "diff", fold, t));
-  }
-
-  chevron(view, side, fold, t) {
-    const next = foldAfter(fold, side), noop = next === fold, [listName, belowName] = SIDE_NAMES[view];
-    const tip = next === null ? `Show the ${side === "list" ? belowName : listName}` : `Hide the ${side === "list" ? listName : belowName}`;
-    return div().id(`fold-${view}-${side}`).size(14).flex_none().flex().items_center().justify_center().rounded(3)
-      .on_mouse_down("left", (_e, cx) => cx.stop_propagation()) // not a drag, not a double-click reset
-      .when(!noop, e => e.cursor_pointer().hover(s => s.bg(t.hover)).tooltip(tip)
-        .on_click((_e, cx) => { this.storePrefs({ [SPLIT[view].fold]: next }); cx.notify(); }))
-      .child(svg(`mods/git-panel/chevron-${side === "list" ? "up" : "down"}.svg`).size(11).text_color(noop ? t.border : t.dim));
-  }
-
-  // A press starts a drag from the laid-out list height (0 / the whole room when a side is collapsed: the
-  // first real move expands it); the second press of a double-click resets the default share, both sides shown.
-  startSplit(view, listId, fold, e, cx) {
-    cx.stop_propagation();
-    const { share, fold: foldKey } = SPLIT[view];
-    if (e.click_count >= 2) { this.drag = null; this.storePrefs({ [share]: null, [foldKey]: null }); cx.notify(); return; }
-    const room = Math.max(0, (this.sizes[`${view}-split`] ?? 0) - DIVIDER_H);
-    const from = fold === "list" ? 0 : fold === "diff" ? room : this.sizes[listId] ?? listHeight(savedShare(this.prefs, view), room);
-    this.drag = startDrag(view, from, room, e.position.y);
-    cx.notify();
-  }
-
-  // A move without the left button held means the release happened outside the window: end there.
-  dragSplit(e, cx) {
-    const d = this.drag;
-    if (!d) return;
-    if (e.pressed_button !== "left") { this.endSplit(cx); return; }
-    const h = dragHeight(d, e.position.y);
-    if (h === d.h) return;
-    d.h = h; d.moved = true;
-    cx.notify();
-  }
-
-  // Only a real move is saved (the share, and both sides shown): a bare click changes nothing.
-  endSplit(cx) {
-    const d = this.drag;
-    if (!d) return;
-    this.drag = null;
-    if (d.moved) this.storePrefs({ [SPLIT[d.view].share]: dragShare(d), [SPLIT[d.view].fold]: null });
-    cx.notify();
+    return h_flex().id(`split-${view}`).h(DIVIDER_H).flex_none().px(6).items_center().child(div().flex_1().h(1).bg(t.border));
   }
 
   changesView(t) {
@@ -1277,13 +1354,20 @@ export default class GitPanel extends View {
       .child(h_flex().flex_none().items_start().px(10).pt(8).pb(6).gap(6)
         .child(div().id("commit-message").flex_1().min_w(0).min_h(30).px(10).py(5).flex().items_center().rounded(6).border_1().border_color(this.typing ? t.accent : t.border).cursor_text()
           .on_mouse_down("left", (_e, cx) => cx.stop_propagation()).child(Textarea.new(this.input).w_full().text_size(12).text_color(t.foreground)))
+        .child(div().h(30).flex().items_center().child(this.iconButton("commit-ai", "mods/git-panel/sparkles.svg", t, cx => this.writeMessage(cx),
+          { ...aiState(this, this.aiFlags()), busy: Boolean(this.generating), color: t.accent, press: {
+            down: (_e, cx) => { cx.stop_propagation(); this.aiPress = { at: Date.now() }; },
+            up: (_e, cx) => { cx.stop_propagation(); this.releaseAi(cx); },
+            right: (_e, cx) => { cx.stop_propagation(); this.aiPress = null; this.openAiMenu(); },
+          } })))
         .child(div().id("commit").h(30).px(12).flex().items_center().rounded(6).text_size(12).font_semibold()
           .bg(enabled ? t.solid : t.raised).text_color(enabled ? t.solid_foreground : t.dim).when(enabled, e => e.cursor_pointer())
           .tooltip(this.staged.length ? "Commit staged changes" : "Stage all and commit")
           .on_click((_e, cx) => this.commit(cx)).child(this.busy ? "…" : "✓ Commit")))
       .child(this.undoLine(t))
       .child(this.termsToggle(t))
-      .child(this.splitView("files", "git-files", files, below, t));
+      // No file picked (none changed, or the picked one was committed): the list takes the room, no empty diff below it.
+      .child(f ? this.splitView("files", "git-files", files, below, t) : files.id("git-files").flex_1().min_h(0));
   }
 
   // Under the commit box while HEAD is still the commit just made here: its hash and subject, and Undo
@@ -1307,7 +1391,9 @@ export default class GitPanel extends View {
       .child(this.badge(where, t.muted, t))
       .when(f?.s !== "D" && Boolean(this.repo), e => e.child(this.button("to-files", "Files", t, () => this.openInFiles(path), { tip: "Show this file as it is now in Files" })))
       .when((f?.add ?? 0) > 0, e => e.child(div().text_size(11).text_color(t.ansi2).child(`+${f.add}`)))
-      .when((f?.del ?? 0) > 0, e => e.child(div().text_size(11).text_color(t.ansi1).child(`−${f.del}`)));
+      .when((f?.del ?? 0) > 0, e => e.child(div().text_size(11).text_color(t.ansi1).child(`−${f.del}`)))
+      .child(this.button("diff-max", this.maxDiff ? "⤡" : "⤢", t, cx => { this.maxDiff = !this.maxDiff; cx.notify(); }, { tip: this.maxDiff ? "Back to the list and the diff" : "Show the diff over the whole panel" }))
+      .child(this.button("diff-close", "×", t, cx => this.closeDiff(cx), { tip: "Close the diff" }));
   }
 
   historyView(t) {
@@ -1732,18 +1818,18 @@ export default class GitPanel extends View {
   }
 
   render(cx) {
+    if (props()?.aiMenu) return harnessMenuView(props().aiMenu, props().token, theme(), this.menuFocus);
     if (props()?.menu) return copyMenuView(this.menu ?? props().menu, theme(), this.menuFocus);
     if (key() !== this.ctxKey) this.refresh(cx, true);
+    if (this.prefs.tab === "changes") this.detectHarnesses(cx);
     if (this.focusBranch && this.naming) { this.focusBranch = false; this.branchInput.focus(); } // drawn now: take the keyboard
     const t = theme(), p = this.prefs, changes = this.conflicts.length + this.staged.length + this.unstaged.length;
     const fold = this.activeFold();
     const unpushed = this.repo?.ahead ?? 0;
     return v_flex().id("git-panel").size_full().min_h(0).rounded(10).overflow_hidden().bg(t.surface).border_1().border_color(t.border).text_color(t.foreground).text_size(13)
+      .on_mouse_move(() => { this.activeAt = Date.now(); })
+      .on_scroll_wheel(() => { this.activeAt = Date.now(); })
       .on_size_change((size, cx) => { if (size.width !== this.w || size.height !== this.h) { this.w = size.width; this.h = size.height; this.diffGen++; cx.notify(); } })
-      // A divider drag follows the pointer anywhere in the window (on_mouse_move stops at the element's edge).
-      .when(Boolean(this.drag), e => e.cursor_row_resize()
-        .on_window_mouse_move((ev, cx) => this.dragSplit(ev, cx))
-        .on_window_mouse_up("left", (_ev, cx) => this.endSplit(cx)))
       .child(h_flex().h(38).flex_none().pl(6).pr(8).gap(2).items_center().border_b(1).border_color(t.border)
         .child(this.tabButton("changes", "Changes", changes, t))
         .child(this.tabButton("history", "History", unpushed, t))

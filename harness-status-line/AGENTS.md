@@ -16,9 +16,10 @@ A component of the `ai_env` repository (read [../AGENTS.md](../AGENTS.md) first 
 ## Commands
 ```bash
 cd ai_env/harness-status-line
-python3 harness_status_line.py status|extract|deploy [--dry-run] [--only shared|claude|claude-personal|qwen|codex|codex-personal|mcode]
+python3 harness_status_line.py status|extract|deploy [--dry-run] [--existing-only] [--only shared|claude|claude-personal|qwen|codex|codex-personal|mcode]
 A=~/.local/share/harness-status-line/statusline-analyze.py
 bash -n ~/.claude/statusline-command.sh && python3 -I $A && python3 -I $A --collect   # check
+python3 tests/harness_status_line_test.py # the sync tool: --existing-only skips a missing harness home, never `shared`; the default still creates it (fake HSL_HOME)
 python3 tests/statusline_herdr_test.py   # the Claude line in/outside Herdr, incl. the analyzer's own flat and promoted profiles (fake home, temp caches)
 python3 tests/history_writer_test.py     # the limit-history writer (stale-replay guard, session tag; fake home)
 python3 tests/analyze_history_test.py    # the history loader, dip / persistent-reset rule, --quarantine-history (temp dirs)

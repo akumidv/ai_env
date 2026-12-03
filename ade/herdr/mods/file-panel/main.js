@@ -30,6 +30,9 @@ import { editBlock, nextDraft, diskChange, clampRange } from "./edit.js";
 const PER_FOLDER = 500, TOTAL = 5000, MAX_TEXT = 400000;
 const LANG = { ts: "js", tsx: "js", mts: "js", cts: "js", jsx: "js", mjs: "js", cjs: "js", toml: "yaml", yml: "yaml", jsonc: "json", json5: "json", svelte: "html", vue: "html", htm: "html", markdown: "md", mdx: "md", bash: "sh", zsh: "sh" };
 const HEADER_H = 32, DIVIDER_H = 16;
+// An open file nobody touched (pointer, wheel, keys, an open) for this long is closed like its × does; a file with unsaved
+// edits stays.
+const IDLE_HIDE_MS = 5 * 60 * 1000;
 // A "panel-tabs.find" request younger than this when the copy starts is still served: the key's press may be what
 // showed Files (a copy made then starts after the request); an older one is not replayed.
 const FIND_FRESH = 2000;
@@ -106,7 +109,7 @@ export default class FilePanel extends View {
     this.prefs.collapsed = collapsedSide(this.prefs.collapsed);
     delete this.prefs.split; // the old "Tree 35%/55%/hidden" toggle
     this.entries = new Map(); this.folders = new Set(); this.pending = new Set(); this.marks = {}; this.ignored = new Set();
-    this.file = null; this.history = []; this.ahead = [];
+    this.file = null; this.history = []; this.ahead = []; this.activeAt = Date.now();
     this.drafts = new Map(); // path → {base, text} (edit.js)
     this.translations = new Map(); // text → the running qwen job (a promise of the translation)
     this.bySpace = bySpaceLoad(); this.spaceId = undefined;
@@ -204,6 +207,8 @@ export default class FilePanel extends View {
   }
 
   tick(cx) {
+    const now = Date.now(), f = this.file;
+    if (f && now - this.activeAt > IDLE_HIDE_MS && !this.drafts.has(f.path) && !f.saving) this.closeFile(cx);
     if (window()?.active === false || this.loading) return;
     this.followSpace(cx);
     this.resolveRoot(cx);
@@ -349,6 +354,7 @@ export default class FilePanel extends View {
   // ---- preview ----------------------------------------------------------------------------
 
   open(path, cx, { line, on, push = true, source, translated } = {}) {
+    this.activeAt = Date.now();
     if (push && this.file && this.file.path !== path) { this.history.push(this.file); this.ahead = []; }
     if (this.history.length > 50) this.history.shift();
     const f = { path, on: on ?? this.ctx?.on ?? null, line, text: null, error: null, showRu: Boolean(translated), editing: this.drafts.has(path) };
@@ -362,6 +368,9 @@ export default class FilePanel extends View {
   }
 
   release() { this.code?.release(); this.code = null; }
+
+  // × in the preview header and the idle timeout.
+  closeFile(cx) { this.release(); if (this.file) this.history.push(this.file); this.file = null; this.remember(); cx.notify(); }
 
   load(f, cx, reload = false) {
     const kind = previewKind(f.path);
@@ -1065,7 +1074,7 @@ export default class FilePanel extends View {
         .child(this.button("fp-reveal", "⌖", t, cx => this.showInTree(f.path, cx), { tip: "Show in the tree" }))
         .when(!f.on, e => e.child(this.button("fp-open", "Open", t, () => this.openDefault(f), { tip: "Open with the default app (an .html in the browser, an image in the viewer)" })))
         .child(this.button("fp-ext", "↗", t, () => this.openExternal(f), { tip: "Open in VS Code (code -g)" }))
-        .child(this.button("fp-close", "×", t, cx => { this.release(); if (this.file) this.history.push(this.file); this.file = null; this.remember(); cx.notify(); }, { tip: "Close the preview" })))
+        .child(this.button("fp-close", "×", t, cx => this.closeFile(cx), { tip: "Close the preview" })))
       .when(Boolean(f.conflict) && dirty, e => e.child(this.conflictBar(f, t)))
       .when(this.findOpen, e => e.child(this.findRow(t, found)))
       .child(this.previewBody(f, t, rendered, found));
@@ -1177,6 +1186,9 @@ export default class FilePanel extends View {
     const treeH = this.drag?.now != null ? treeHeight(this.drag.now / room, room) : treeHeightFor(this.prefs.collapsed, this.prefs.tree, room);
     const showPreview = this.drag?.now != null || this.prefs.collapsed !== "preview";
     return v_flex().id("file-panel").track_focus(this.panelFocus).size_full().min_h(0).rounded(10).overflow_hidden().bg(t.surface).border_1().border_color(t.border).text_color(t.foreground).text_size(13)
+      .on_mouse_move(() => { this.activeAt = Date.now(); })
+      .on_scroll_wheel(() => { this.activeAt = Date.now(); })
+      .on_key_down(() => { this.activeAt = Date.now(); })
       .on_mouse_down("left", (e) => this.pressed(e)) // not stopped: the tree, the divider and the menu keep their presses
       .on_size_change((size, cx) => { if (Math.abs(size.height - this.h) > 4) { this.h = size.height; cx.notify(); } })
       .on_window_mouse_move((e, cx) => this.dragTo(e, cx))

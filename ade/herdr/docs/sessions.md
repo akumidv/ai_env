@@ -159,7 +159,7 @@ Deviations and choices made while building:
   Rows sit 14 px in under their section header.
 - **Views: This folder | All** (owner, 2026-11-27; `session-panel.prefs.view`). *This folder* is the view above. *All* shows the sessions
   of every folder (the same list, without the folder filter) as a folder tree (`folderTree`): path segments from the root, home as `~`,
-  a chain of folders with one child and no sessions of their own joined into one node (`~/workspace/acme/app` → `provider`,
+  a chain of folders with one child and no sessions of their own joined into one node (`~/workspace/acme/app` → `alpha`,
   `beta`); a folder row shows its subtree's count and newest age; siblings ordered by their newest session; a folder's
   sessions (newest first, indented by depth, the agent icon naming the harness) come before its subfolders. Folders fold with their
   chevron (`session-panel.prefs.folders` = `{folder: open}`; by default only the top level is open), and only open folders' contents are

@@ -12,7 +12,8 @@ import { spaces, panes, focused, hc, exec, run, theme, home, appHome, readTextFi
 import { workingRoot } from "./working-folder.js";
 
 const STACK = "panel-shell-term";
-const sid = (spaceId) => spaceId.replace(/^sp/, "").slice(0, 16);
+// A remote space's id carries its machine ("hostshield/sp6ee…"); a terminal name cannot hold the slash.
+const sid = (spaceId) => spaceId.replace(/^.*\//, "").replace(/^sp/, "").slice(0, 16);
 const docks = () => shared("panel-shell.dock") ?? {};
 const clone = (x) => JSON.parse(JSON.stringify(x));
 
@@ -262,7 +263,7 @@ export default class PanelShell extends View {
         .children((dock?.tabs ?? []).map(pill))
         .child(button(t, "ps-new", "+", "New bash tab (in the space's working folder)", (cx) => this.newTab(cx))))
       .when(Boolean(this.foreign), (e) => e.child(div().flex_1().truncate().text_size(11).text_color(t.dim).child("other profile's space: its dock is in that window")))
-      .when(Boolean(this.error), (e) => e.child(div().flex_none().max_w(160).truncate().text_size(11).text_color(t.ansi1).tooltip(this.error).child(this.error)))
+      .when(Boolean(this.error), (e) => e.child(div().id("ps-error").flex_none().max_w(160).truncate().cursor_pointer().text_size(11).text_color(t.ansi1).tooltip(`${this.error}\n\nClick to copy`).on_click((_e, cx) => cx.write_to_clipboard(this.error)).child(this.error)))
       .child(button(t, "ps-split-r", "◫", "Split right: a new bash beside the current one", (cx) => this.split("row", cx)))
       .child(button(t, "ps-split-d", "⬓", "Split down: a new bash under the current one", (cx) => this.split("column", cx)))
       .child(button(t, "ps-cd", "cd", "cd the current dock terminal to the space's working folder", (cx) => this.cdWorking(tab, cx)))

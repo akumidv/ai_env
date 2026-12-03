@@ -145,7 +145,7 @@ deliberately does not use `t.blocked`; red is kept for the cache chip.
   that has been resting since at most 60 s after the marker (or before it). **The marker only silences the cache chip and never hides an unseen reply:** a covered `done` (finished while the owner
   was not looking) stays `done` (hourglass) with no cache chip, even past 40 min; a covered `idle` (already seen) is published as `sleeping` (a light blue empty ring (`t.accent`), no chip; it was `idle` before 2026-11-26).
   `resume` is left out on purpose: a resumed context is large and its cache is cold, so the chip is real news there. Any later work changes the stamp and ends the quiet. A question
-  (`blocked`) and `working` are never touched. Remote machines' agents (`machine/…` addresses) are not covered. The hook commands are in [`claude-hooks.json`](../claude-hooks.json) (README "Compact marker"; test `tests/claude_hooks_test.py`).
+  (`blocked`) and `working` are never touched. Remote machines' agents (`machine/…` addresses) are not covered. The hook commands are in [`claude-hooks.json`](../claude-hooks.json) (README "Compact marker"; test `tests/claude_hooks_test.py`). Qwen Code's `/compress` leaves the same marker through its own `PostCompact` hook ([`qwen-hooks.json`](../qwen-hooks.json), added 2026-12-01). **Auto-compact (built 2026-12-01):** at 55 min of rest, `space-tree` sends `/compact` (`/compress` for Qwen) once until the owner prompts again (`autoCompactCommand`, `trackAutoSent`, `agent-state.js`; README "Auto-compact").
 
 ### Data flow
 

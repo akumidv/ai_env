@@ -1,0 +1,28 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup|clear",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -z \"${HC_TERMINAL_ID-}\" ] || { d=\"$HOME/.config/herdr-app/ai_env/compacted\"; mkdir -p \"$d\" && date +%s > \"$d/$HC_TERMINAL_ID\"; }",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostCompact": [
+      {
+        "matcher": "manual",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -z \"${HC_TERMINAL_ID-}\" ] || { d=\"$HOME/.config/herdr-app/ai_env/compacted\"; mkdir -p \"$d\" && date +%s > \"$d/$HC_TERMINAL_ID\"; }",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -36,22 +36,31 @@ Every component has the same three commands in its own sync tool:
 
 ```bash
 git clone <this repo> ~/workspace/ai_env && cd ~/workspace/ai_env
-# Dev layer: akmon is a git-pinned dev dependency in .venv (needs uv and python >= 3.12)
-uv sync
-# Status lines (needs python3 ≥ 3.11, bash ≥ 4.2, jq, awk); see harness-status-line/README.md for recording with no open session
-(cd harness-status-line && python3 harness_status_line.py deploy --dry-run && python3 harness_status_line.py deploy)
-# Herdr add-ons (install Herdr first and start it once so ~/.config/herdr-app exists)
-(cd ade/herdr && python3 herdr_sync.py deploy && herdr-app do layout.switch '{"name":"my-main"}')
-# Herdr profiles (optional): names and colours are marks in the profile folders, not in the repo
-# (cd ade/herdr && python3 herdr_profile.py new NAME --main --color #3b6fd4)   # mark the main home, then `new NAME --color #rrggbb` per profile
+./install.sh --check             # what this machine lacks or has out of date; nothing is written
+./install.sh --tools             # install: tmux / lazygit / fresh / revdiff / LazyVim into ~/.local, then every component
 ```
 
-Each `deploy` can be rerun: it changes nothing when the machine is already in sync.
+- **The role** is detected: a machine with `herdr-app` on `PATH` is a *workstation* (status lines, Herdr mods, layout,
+  profiles), any other is a *server* (status lines, the agent-side hooks, `herdr-tmux`). Give it explicitly as the first
+  argument (`./install.sh server`). On a workstation install Herdr first and start it once, so `~/.config/herdr-app` exists;
+  after the first install pick the layout once: `herdr-app do layout.switch '{"name":"my-main"}'`.
+- **Without `--tools`** nothing is downloaded: the third-party tools are only checked (`./install-tools.sh --check`).
+  Their versions are pinned with checksums in `tools.json`; an older copy is replaced only by `./install-tools.sh --upgrade <id>`.
+- **Servers from the workstation**, without a clone or git there: `./install.sh --servers all --tools` (or a machine name
+  from `hc machine ls`); `./install.sh --check --servers all` shows every machine in one run.
+- Dependencies: `python3` >= 3.11, `bash` >= 4.2, `jq`, `awk`, `git`; on a server `tmux` and `hc`. Nothing runs as root.
+- Optional afterwards: the dev layer (`uv sync`, akmon in `.venv`) and Herdr profiles
+  (`cd ade/herdr && python3 herdr_profile.py new NAME --color #rrggbb`, see [ade/herdr/README.md](ade/herdr/README.md)).
+
+Every step can be rerun: it changes nothing when the machine is already in sync. The design is in
+[ade/herdr/docs/remote.md](ade/herdr/docs/remote.md).
 
 ## Layout
 
 ```
 README.md, AGENTS.md      this overview; rules for agents working in the repo
+install.sh                the whole repo onto a machine (workstation or server role; --servers, --check, --tools)
+install-tools.sh, tools.json  the TUI tools (tmux, lazygit, fresh, revdiff, LazyVim) pinned, checksummed, into ~/.local
 harness-status-line/      component: status lines + analyzer (own README, AGENTS, docs/)
 ade/
   herdr/                  component: Herdr mods + layout (own README)

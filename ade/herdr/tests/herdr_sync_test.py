@@ -62,7 +62,7 @@ class SyncCase(unittest.TestCase):
 
     def sync(self, command, *extra):
         env = {**os.environ, "HOME": str(self.home), "HERDR_APP_HOME": str(self.app), "HERDR_PROFILE_STATE_DIR": str(self.state),
-               "HERDR_CLAUDE_DIRS": ":".join(map(str, self.claude)), "PATH": os.defpath, "PYTHONDONTWRITEBYTECODE": "1"}
+               "HERDR_CLAUDE_DIRS": ":".join(map(str, self.claude)), "HERDR_QWEN_DIRS": "", "PATH": os.defpath, "PYTHONDONTWRITEBYTECODE": "1"}
         return subprocess.run([sys.executable, str(HERE / "herdr_sync.py"), command, "--repo", str(self.repo), *extra],
                               env=env, capture_output=True, text=True)
 
@@ -296,6 +296,80 @@ class BashrcTest(SyncCase):
         self.assertNotEqual(res.returncode, 0)
         self.assertEqual(self.bashrc.read_text(), "# >>> project .env x >>>\nno end\n")
 
+
+
+class AgentOnlyTest(SyncCase):
+    """--agent-only: only the hooks and the ~/.bashrc block, on a machine with no Herdr app home and no herdr-app."""
+
+    BLOCK = BashrcTest.BLOCK
+
+    def setUp(self):
+        super().setUp()
+        (self.repo / "bashrc.sh").write_text(self.BLOCK)
+        (self.repo / "mods" / "m").mkdir()
+        (self.repo / "mods" / "m" / "main.js").write_text("x\n")
+
+    def no_app_home(self):
+        """A server: no Herdr app home at all (the inherited SyncCase tests keep theirs)."""
+        self.app.rmdir()
+
+    def test_without_the_flag_a_missing_app_home_stops(self):
+        self.no_app_home()
+        res = self.sync("status")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("no Herdr app home", res.stderr)
+
+    def test_deploy_writes_only_agent_side_parts_then_status_is_clean(self):
+        self.no_app_home()
+        res = self.sync("status", "--agent-only")
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+        self.assertNotIn("mods/", res.stdout)
+        self.assertIn("agent-side parts only", res.stdout)
+        res = self.sync("deploy", "--agent-only")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertFalse(self.app.exists(), "no app home is created")
+        self.assertEqual((self.home / ".bashrc").read_text(), self.BLOCK)
+        for d in self.claude:
+            hooks = json.loads((d / "settings.json").read_text())["hooks"]["SessionStart"]
+            self.assertEqual(hooks, [{"hooks": [FOREIGN]}, {"hooks": [NEW]}])
+        res = self.sync("status", "--agent-only")
+        self.assertEqual(res.returncode, 0, res.stdout)
+        self.assertIn("everything in sync", res.stdout)
+
+    def test_qwen_hooks_are_agent_side(self):
+        self.no_app_home()
+        qwen = self.home / ".qwen"
+        qwen.mkdir()
+        (qwen / "settings.json").write_text(json.dumps({"model": "q"}))
+        (self.repo / "qwen-hooks.json").write_text(json.dumps({"hooks": {"PostCompact": [{"hooks": [NEW]}]}}))
+        env = {"HERDR_QWEN_DIRS": str(qwen)}
+        res = self.sync_env(env, "deploy", "--agent-only")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(json.loads((qwen / "settings.json").read_text()), {"model": "q", "hooks": {"PostCompact": [{"hooks": [NEW]}]}})
+
+    def test_dry_run_changes_nothing(self):
+        self.no_app_home()
+        before = [(d / "settings.json").read_text() for d in self.claude]
+        res = self.sync("deploy", "--agent-only", "--dry-run")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("bashrc.sh", res.stdout)
+        self.assertFalse((self.home / ".bashrc").exists())
+        self.assertEqual([(d / "settings.json").read_text() for d in self.claude], before)
+
+    def test_extract_brings_back_only_agent_side_parts(self):
+        self.no_app_home()
+        (self.home / ".bashrc").write_text("# >>> project .env x >>>\nedited\n# <<< project .env <<<\n")
+        res = self.sync("extract", "--agent-only")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual((self.repo / "bashrc.sh").read_text(), "# >>> project .env x >>>\nedited\n# <<< project .env <<<\n")
+        self.assertEqual((self.repo / "mods" / "m" / "main.js").read_text(), "x\n")
+
+    def sync_env(self, extra_env, command, *extra):
+        env = {**os.environ, "HOME": str(self.home), "HERDR_APP_HOME": str(self.app), "HERDR_PROFILE_STATE_DIR": str(self.state),
+               "HERDR_CLAUDE_DIRS": ":".join(map(str, self.claude)), "HERDR_QWEN_DIRS": "", "PATH": os.defpath,
+               "PYTHONDONTWRITEBYTECODE": "1", **extra_env}
+        return subprocess.run([sys.executable, str(HERE / "herdr_sync.py"), command, "--repo", str(self.repo), *extra],
+                              env=env, capture_output=True, text=True)
 
 
 if __name__ == "__main__":

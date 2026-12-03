@@ -28,3 +28,30 @@ export async function createSpace(machine, { pick, run, close }) {
   close();
   if (folder) run("space.new", { folder, machine: "" });
 }
+
+// The `programs.json` ids of the "Tools" group (docs/remote.md "Tools"): programs.json has no field for a group, so
+// knownAgents() lists them with the agents and the menu splits them off by their `key`.
+export const TOOL_IDS = ["lazygit", "fresh", "revdiff", "lazyvim"];
+
+// Which row a key 1-9 starts: the installed programs, agents first, then tools.
+const NUMBER_KEYS = 9;
+
+// The menu's two groups from knownAgents() (`programs`, in its order), each as rows `{ program, number }`: the installed
+// ones first, then up to two that are not installed (dimmed, "not installed"), unless the check `failed` (then the list
+// is the last cached one and "not installed" is not known). `number`: the 1-9 key of an installed row, counted across
+// the agents and then the tools; null for the rest. `numbered`: the programs by key, `numbered[n - 1]` for key n.
+export function menuGroups(programs, failed = false) {
+  const tool = new Set(TOOL_IDS);
+  const pick = list => {
+    const installed = list.filter(p => p.installed);
+    return { installed, shown: failed ? installed : [...installed, ...list.filter(p => !p.installed).slice(0, 2)] };
+  };
+  const agents = pick(programs.filter(p => !tool.has(p.key)));
+  const tools = pick(programs.filter(p => tool.has(p.key)));
+  const numbered = [...agents.installed, ...tools.installed].slice(0, NUMBER_KEYS);
+  const rows = shown => shown.map(program => {
+    const index = numbered.indexOf(program);
+    return { program, number: index < 0 ? null : index + 1 };
+  });
+  return { agents: rows(agents.shown), tools: rows(tools.shown), numbered };
+}

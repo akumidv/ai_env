@@ -18,7 +18,7 @@ claude/
   settings.fragment.json        # {"statusLine": {...}} from ~/.claude/settings.json
   claude-personal/              # profile ~/.claude-personal (CLAUDE_CONFIG_DIR): own fragment, same script
     settings.fragment.json
-tests/                          # python3 tests/{statusline_herdr,history_writer,analyze_history,analyze_hypothesis,analyze_profile,analyze_unit,burn_table}_test.py (fake home + temp caches, never the live ones)
+tests/                          # python3 tests/{harness_status_line,statusline_herdr,history_writer,analyze_history,analyze_hypothesis,analyze_profile,analyze_unit,burn_table}_test.py (fake home + temp caches, never the live ones)
 AGENTS.md                       # agent instructions: what is here, how to continue
 docs/                           # requirements, architecture, measurements, roadmap
 qwen/
@@ -42,8 +42,10 @@ python3 harness_status_line.py status                  # live configs vs reposit
 python3 harness_status_line.py extract [--dry-run]     # live configs -> repository
 python3 harness_status_line.py deploy  [--dry-run]     # repository -> live configs
 python3 harness_status_line.py deploy --only claude codex-personal
+python3 harness_status_line.py deploy --existing-only  # only the harness homes that exist (a server)
 ```
 
+- `--existing-only` (all three commands): a harness or profile whose home folder does not exist is skipped (`[codex-personal] skipped (no ~/.codex-personal)`) instead of being created (deploy) or listed as `only in repo` (status). `shared` is this tool's own folder and is never skipped. Without the flag every target is deployed (a workstation). `install.sh server` passes it.
 - `--only` accepts a harness (`claude`, `qwen`, `codex`, `mcode`) or a profile (`claude-personal`, `codex-personal`); a harness name includes its profiles.
 - `deploy` **merges** fragments into existing configs: foreign keys are untouched. A `*.bak-hsl-<time>` copy is made before any edit. `--dry-run` shows the diff and writes nothing. A repeated `deploy` changes nothing.
 - The `settings.json` format is normalized on merge (2-space indent); the original is kept in the backup.

@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 // The mod file is a plain `.js` module without a package.json next to it: load a `.mjs` copy.
 const dir = mkdtempSync(join(tmpdir(), "agent-state-"));
 copyFileSync(join(dirname(fileURLToPath(import.meta.url)), "../mods/space-tree/agent-state.js"), join(dir, "agent-state.mjs"));
-const { CACHE_WARN_MS, CACHE_EXPIRED_MS, cacheLevel, trackSince, publishState, worstOf, quietAfterCompact, COMPACT_GRACE_MS, headerState } = await import(join(dir, "agent-state.mjs"));
+const { CACHE_WARN_MS, CACHE_EXPIRED_MS, cacheLevel, trackSince, publishState, worstOf, quietAfterCompact, COMPACT_GRACE_MS, headerState, autoCompactCommand, AUTO_COMPACT_MS, trackAutoSent } = await import(join(dir, "agent-state.mjs"));
 
 const MIN = 60000;
 const agent = (address, status) => ({ address, status });
@@ -108,3 +108,32 @@ assert.ok(marksBlock("space-tree/main.js"), "space-tree/main.js has the agent st
 assert.equal(marksBlock("tab-bar/main.js"), marksBlock("space-tree/main.js"), "tab-bar's marks block must equal space-tree's");
 
 console.log("agent-state: ok");
+
+// Auto-compact 5 min before the cache expires: a local resting agent of a known harness, once per rest, not when covered.
+{
+  const a = (key, status = "idle", address = "t1") => ({ address, status, program: { key } });
+  const at = 1000, late = at + AUTO_COMPACT_MS;
+  assert.equal(AUTO_COMPACT_MS, 55 * MIN);
+  assert.equal(autoCompactCommand(a("claude"), at, late - 1, undefined, undefined), null, "not yet");
+  assert.equal(autoCompactCommand(a("claude"), at, late, undefined, undefined), "/compact");
+  assert.equal(autoCompactCommand(a("codex", "done"), at, late, undefined, undefined), "/compact");
+  assert.equal(autoCompactCommand(a("qwen"), at, late, undefined, undefined), "/compress");
+  assert.equal(autoCompactCommand(a("pi"), at, late, undefined, undefined), null, "unknown harness");
+  assert.equal(autoCompactCommand(a("claude", "working"), at, late, undefined, undefined), null);
+  assert.equal(autoCompactCommand(a("claude", "blocked"), at, late, undefined, undefined), null);
+  assert.equal(autoCompactCommand(a("claude", "idle", "hostshield/t1"), at, late, undefined, undefined), null, "remote");
+  assert.equal(autoCompactCommand(a("claude"), at, late, undefined, { works: 0, last: null }), null, "already sent");
+  assert.equal(autoCompactCommand(a("claude"), at, late, at, undefined), null, "a compact marker covers it");
+  assert.equal(autoCompactCommand(a("claude"), at, at + CACHE_EXPIRED_MS, undefined, undefined), null, "cache already gone");
+}
+{
+  let e = { works: 0, last: null };
+  assert.equal(trackAutoSent(e, "idle", 5), e, "resting keeps it");
+  e = trackAutoSent(e, "working", 10);
+  assert.deepEqual(e, { works: 1, last: 10 }, "the compact's own work");
+  assert.equal(trackAutoSent(e, "working", 10), e, "same stretch counts once");
+  assert.equal(trackAutoSent(e, "idle", 20), e);
+  assert.equal(trackAutoSent(e, "working", 30), undefined, "a prompt re-arms");
+  assert.equal(trackAutoSent(undefined, "working", 1), undefined);
+}
+console.log("auto-compact ok");

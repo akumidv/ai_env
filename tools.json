@@ -1,0 +1,88 @@
+{
+  "_comment": [
+    "The tools install-tools.sh checks and installs (design: ade/herdr/docs/remote.md, 'Tools: install-tools.sh and the + menu').",
+    "An id is the same as its programs.json entry. tier: required | panels | optional. version: the pin (null = check only).",
+    "probe: how to read the installed version: the binary looked up on PATH, its arguments, a regex whose group 1 is the version.",
+    "parts: what install-tools.sh downloads from a GitHub release; {version} in tag / asset is the part's version; asset per arch",
+    "(uname -m: x86_64, aarch64). checksum: {\"file\": <asset of the release with '<sha256>  <name>' lines>} or",
+    "{\"digest\": true} (the asset's sha256 digest from the GitHub API). layout: tar-bin (the members of 'bins' copied into",
+    "~/.local/bin), tar-folder (the archive's top folder becomes ~/.local/opt/<part>-<version>/, 'bins' linked into",
+    "~/.local/bin), gz-bin (one gzipped binary). uv: installed with 'uv tool install <package>==<version>'.",
+    "lazyvim: also the LazyVim starter into ~/.config/nvim (only when it does not exist) and a headless plugin sync.",
+    "Pins checked against the GitHub releases and PyPI on 2026-12-03."
+  ],
+  "tools": [
+    {
+      "id": "hc", "tier": "required", "purpose": "the viewer (herdr-core CLI)", "version": null,
+      "probe": {"bin": "hc", "args": ["--version"], "regex": "(\\d+\\.\\d+(?:\\.\\d+)?)"}
+    },
+    {
+      "id": "git", "tier": "required", "purpose": "status lines, Changes", "version": null,
+      "probe": {"bin": "git", "args": ["--version"], "regex": "(\\d+\\.\\d+(?:\\.\\d+)?)"}
+    },
+    {
+      "id": "python3", "tier": "required", "purpose": "status lines, sync tools", "version": null,
+      "probe": {"bin": "python3", "args": ["--version"], "regex": "(\\d+\\.\\d+(?:\\.\\d+)?)"}
+    },
+    {
+      "id": "jq", "tier": "required", "purpose": "status lines", "version": null,
+      "probe": {"bin": "jq", "args": ["--version"], "regex": "(\\d+\\.\\d+(?:\\.\\d+)?)"}
+    },
+    {
+      "id": "tmux", "tier": "required", "purpose": "the phone viewer", "version": "3.8", "only_when_missing": true,
+      "probe": {"bin": "tmux", "args": ["-V"], "regex": "(\\d+\\.\\d+[a-z]?)"},
+      "parts": [
+        {"name": "tmux", "repo": "tmux/tmux-builds", "version": "3.8", "tag": "v{version}",
+         "asset": {"x86_64": "tmux-{version}-linux-x86_64.tar.gz", "aarch64": "tmux-{version}-linux-arm64.tar.gz"},
+         "checksum": {"digest": true}, "layout": "tar-bin", "bins": {"tmux": "tmux"}}
+      ]
+    },
+    {
+      "id": "lazygit", "tier": "panels", "purpose": "Changes", "version": "0.67.0",
+      "probe": {"bin": "lazygit", "args": ["--version"], "regex": "version='?v?(\\d+\\.\\d+\\.\\d+)"},
+      "parts": [
+        {"name": "lazygit", "repo": "jesseduffield/lazygit", "version": "0.67.0", "tag": "v{version}",
+         "asset": {"x86_64": "lazygit_{version}_linux_x86_64.tar.gz", "aarch64": "lazygit_{version}_linux_arm64.tar.gz"},
+         "checksum": {"file": "checksums.txt"}, "layout": "tar-bin", "bins": {"lazygit": "lazygit"}}
+      ]
+    },
+    {
+      "id": "fresh", "tier": "panels", "purpose": "Files", "version": "0.5.10",
+      "probe": {"bin": "fresh", "args": ["--version"], "regex": "(\\d+\\.\\d+\\.\\d+)"},
+      "parts": [
+        {"name": "fresh", "repo": "sinelaw/fresh", "version": "0.5.10", "tag": "v{version}",
+         "asset": {"x86_64": "fresh-editor-x86_64-unknown-linux-musl.tar.gz", "aarch64": "fresh-editor-aarch64-unknown-linux-musl.tar.gz"},
+         "checksum": {"file": "{asset}.sha256"}, "layout": "tar-folder", "bins": {"fresh": "fresh"}}
+      ]
+    },
+    {
+      "id": "revdiff", "tier": "panels", "purpose": "reviewing a diff", "version": "1.15.0",
+      "probe": {"bin": "revdiff", "args": ["--version"], "regex": "(\\d+\\.\\d+\\.\\d+)"},
+      "parts": [
+        {"name": "revdiff", "repo": "umputun/revdiff", "version": "1.15.0", "tag": "v{version}",
+         "asset": {"x86_64": "revdiff_{version}_linux_amd64.tar.gz", "aarch64": "revdiff_{version}_linux_arm64.tar.gz"},
+         "checksum": {"file": "revdiff_{version}_checksums.txt"}, "layout": "tar-bin", "bins": {"revdiff": "revdiff"}}
+      ]
+    },
+    {
+      "id": "lazyvim", "tier": "panels", "purpose": "an editor (Neovim + LazyVim)", "version": "0.12.7", "lazyvim": true,
+      "probe": {"bin": "nvim", "args": ["--version"], "regex": "NVIM v?(\\d+\\.\\d+\\.\\d+)"},
+      "parts": [
+        {"name": "nvim", "repo": "neovim/neovim", "version": "0.12.7", "tag": "v{version}",
+         "asset": {"x86_64": "nvim-linux-x86_64.tar.gz", "aarch64": "nvim-linux-arm64.tar.gz"},
+         "checksum": {"digest": true}, "layout": "tar-folder", "bins": {"nvim": "bin/nvim"},
+         "probe": {"bin": "nvim", "args": ["--version"], "regex": "NVIM v?(\\d+\\.\\d+\\.\\d+)"}},
+        {"name": "tree-sitter", "repo": "tree-sitter/tree-sitter", "version": "0.27.2", "tag": "v{version}",
+         "asset": {"x86_64": "tree-sitter-linux-x64.gz", "aarch64": "tree-sitter-linux-arm64.gz"},
+         "checksum": {"digest": true}, "layout": "gz-bin", "bins": {"tree-sitter": "tree-sitter"},
+         "probe": {"bin": "tree-sitter", "args": ["--version"], "regex": "(\\d+\\.\\d+\\.\\d+)"}}
+      ],
+      "starter": "https://github.com/LazyVim/starter"
+    },
+    {
+      "id": "tmuxp", "tier": "optional", "purpose": "the owner's own yaml sessions", "version": "1.84.0",
+      "probe": {"bin": "tmuxp", "args": ["--version"], "regex": "(\\d+\\.\\d+\\.\\d+)"},
+      "uv": {"package": "tmuxp"}
+    }
+  ]
+}

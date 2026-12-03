@@ -12,6 +12,55 @@
       "run": [
         "qwen"
       ]
+    },
+    "lazygit": {
+      "name": "lazygit",
+      "icon": "program-icons/lazygit.svg",
+      "tint": true,
+      "tile": "#c2410c",
+      "color": "#ffffff",
+      "match": [
+        "lazygit"
+      ],
+      "run": [
+        "lazygit"
+      ]
+    },
+    "fresh": {
+      "name": "Fresh",
+      "icon": "program-icons/fresh.svg",
+      "tint": true,
+      "tile": "#15803d",
+      "color": "#ffffff",
+      "match": [
+        "fresh"
+      ],
+      "run": [
+        "fresh"
+      ]
+    },
+    "revdiff": {
+      "name": "revdiff",
+      "icon": "program-icons/revdiff.svg",
+      "tint": true,
+      "tile": "#6d28d9",
+      "color": "#ffffff",
+      "match": [
+        "revdiff"
+      ],
+      "run": [
+        "revdiff"
+      ]
+    },
+    "lazyvim": {
+      "name": "LazyVim",
+      "icon": "program-icons/lazyvim.svg",
+      "tint": true,
+      "tile": "#1d4ed8",
+      "color": "#ffffff",
+      "run": [
+        "nvim"
+      ]
     }
   }
 }

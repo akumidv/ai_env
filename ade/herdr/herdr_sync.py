@@ -10,6 +10,8 @@ The repository is the source of truth: edit here, then `deploy`.
 
 `--repo DIR` (before or after the command) takes mods/ and layouts/ from DIR instead of this folder
 (herdr_transfer.py deploys an unpacked bundle that way).
+`--agent-only` limits any command to the agent-side parts (AGENT_KINDS: the Claude / Qwen hooks and the ~/.bashrc block)
+and needs no Herdr app home and no `herdr-app`: a server whose agents run in herdr-core terminals (docs/remote.md, "Install").
 
 What is synced: every folder under mods/ (one Herdr mod each), every file under layouts/ and under themes/,
 programs.json (agents for the + menu and how programs show) and program-icons/ (the icons it names).
@@ -19,7 +21,8 @@ the local file winning per program. extract brings back only the entries the loc
 claude-hooks.json = the Claude Code hooks this component needs (compact marker, session record for resume, config
 variant label); deploy merges them into the settings.json of every Claude config dir (~/.claude and each
 ~/.claude-<name> with a settings.json; $HERDR_CLAUDE_DIRS, `:`-separated, replaces the list): hooks of this component
-(recognised by MARKERS in their command) are replaced, every other hook stays.
+(recognised by MARKERS in their command) are replaced, every other hook stays. qwen-hooks.json does the same for
+~/.qwen/settings.json (Qwen's compact marker after /compress; $HERDR_QWEN_DIRS replaces the list).
 keys.json = key bindings this component needs (search in a terminal and in the Files panel); deploy merges them into the
 app home's keys.json, section by section: a missing key is added, a key the owner bound to another action is kept and
 reported (status counts it as in sync, "kept (owner's binding)"), every other section and key stays as it is, backup
@@ -70,6 +73,8 @@ KEEP = {"id", "size", "min", "max", "background", "radius", "border", "padding"}
 LOCAL_PROGRAMS = "programs.local.json"
 # A hook command with one of these is this component's (also the older paths, so a deploy replaces them).
 MARKERS = ("herdr-app/ai_env/", "ai_env.claude=", "ai_env/herdr/compacted")
+# The pairs a machine without the Herdr app needs (its agents still run in herdr-core terminals): `--agent-only`.
+AGENT_KINDS = ("hooks", "bashrc")
 
 
 def claude_dirs():
@@ -78,6 +83,14 @@ def claude_dirs():
         return [Path(p) for p in os.environ["HERDR_CLAUDE_DIRS"].split(":") if p]
     home = Path.home()
     return [d for d in [home / ".claude", *sorted(home.glob(".claude-*"))] if (d / "settings.json").is_file()]
+
+
+def qwen_dirs():
+    """The Qwen Code config dirs whose settings.json gets qwen-hooks.json ($HERDR_QWEN_DIRS, `:`-separated, replaces the list)."""
+    if os.environ.get("HERDR_QWEN_DIRS") is not None:
+        return [Path(p) for p in os.environ["HERDR_QWEN_DIRS"].split(":") if p]
+    d = Path.home() / ".qwen"
+    return [d] if (d / "settings.json").is_file() else []
 
 
 def ours(hook):
@@ -242,8 +255,29 @@ def normalized(path):
     return set_volatile(tree, {k: dict(VOLATILE[k]) for k in volatile(tree)})
 
 
-def pairs():
-    """(kind, repo path, live path) for everything either side has."""
+def pairs(agent_only: bool = False) -> list:
+    """(kind, repo path, live path) for everything either side has; only the AGENT_KINDS pairs when `agent_only`."""
+    out = [] if agent_only else app_pairs()
+    if (REPO / "claude-hooks.json").is_file():
+        for d in claude_dirs():
+            out.append(("hooks", REPO / "claude-hooks.json", d / "settings.json"))
+    if (REPO / "qwen-hooks.json").is_file():
+        for d in qwen_dirs():
+            out.append(("hooks", REPO / "qwen-hooks.json", d / "settings.json"))
+    if (REPO / "bashrc.sh").is_file():
+        out.append(("bashrc", REPO / "bashrc.sh", bashrc_file()))
+    if agent_only:
+        return out
+    if (REPO / "keys.json").is_file():
+        out.append(("keys", REPO / "keys.json", LIVE / "keys.json"))
+    for p in sorted((REPO / "program-icons").glob("*")):
+        if p.is_file():
+            out.append(("icon", p, LIVE / "program-icons" / p.name))
+    return out
+
+
+def app_pairs() -> list:
+    """The pairs that land in the Herdr app home and come before the agent-side ones (mods, layouts, themes, programs)."""
     out = []
     for folder in sorted({p.name for p in (REPO / "mods").iterdir() if p.is_dir()}):
         r, l = REPO / "mods" / folder, LIVE / "mods" / folder
@@ -255,16 +289,6 @@ def pairs():
         out.append(("theme", p, LIVE / "themes" / p.name))
     if (REPO / "programs.json").is_file():
         out.append(("programs", REPO / "programs.json", LIVE / "programs.json"))
-    if (REPO / "claude-hooks.json").is_file():
-        for d in claude_dirs():
-            out.append(("hooks", REPO / "claude-hooks.json", d / "settings.json"))
-    if (REPO / "bashrc.sh").is_file():
-        out.append(("bashrc", REPO / "bashrc.sh", bashrc_file()))
-    if (REPO / "keys.json").is_file():
-        out.append(("keys", REPO / "keys.json", LIVE / "keys.json"))
-    for p in sorted((REPO / "program-icons").glob("*")):
-        if p.is_file():
-            out.append(("icon", p, LIVE / "program-icons" / p.name))
     return out
 
 
@@ -285,9 +309,9 @@ def same(kind, r, l):
     return filecmp.cmp(r, l, shallow=False)
 
 
-def status(_args):
+def status(args):
     dirty = 0
-    for kind, r, l in pairs():
+    for kind, r, l in pairs(args.agent_only):
         name = r.relative_to(REPO).as_posix() + (f" -> {l}" if kind in ("hooks", "bashrc") else "")
         state = ("in sync" if same(kind, r, l) else "missing in app home" if not l.exists()
                  else "only in app home (extract to keep)" if not r.exists() else "differs")
@@ -296,7 +320,8 @@ def status(_args):
         if kind == "keys" and l.exists():
             for line in keys_lines(json.loads(l.read_text()), json.loads(r.read_text())):
                 print(f"      {line}")
-    print(f"app home: {LIVE}\n{'everything in sync' if not dirty else f'{dirty} file(s) differ'}")
+    where = "agent-side parts only (--agent-only)" if args.agent_only else f"app home: {LIVE}"
+    print(f"{where}\n{'everything in sync' if not dirty else f'{dirty} file(s) differ'}")
     return 0 if not dirty else 1
 
 
@@ -329,7 +354,7 @@ def deploy_keys(fragment_file: Path, live_file: Path, dry_run: bool) -> None:
 
 def deploy(args):
     changed_mods = set()
-    for kind, r, l in pairs():
+    for kind, r, l in pairs(args.agent_only):
         if kind == "keys":
             deploy_keys(r, l, args.dry_run)
             continue
@@ -370,7 +395,7 @@ def deploy(args):
 
 
 def extract(args):
-    for kind, r, l in pairs():
+    for kind, r, l in pairs(args.agent_only):
         # keys.json in the repo is this component's fragment, written here; the owner's own bindings are never pulled in.
         if kind == "keys" or not l.exists() or same(kind, r, l):
             continue
@@ -402,12 +427,14 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("command", choices=["status", "deploy", "extract"])
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--agent-only", action="store_true",
+                    help="only the agent-side parts (hooks, ~/.bashrc block); no Herdr app home needed")
     ap.add_argument("--repo", type=Path, default=REPO, help="folder holding mods/ and layouts/ (default: this folder)")
     args = ap.parse_args()
     REPO = args.repo.resolve()
     if not REPO.is_dir():
         sys.exit(f"--repo {args.repo} is not a folder")
-    if not LIVE.is_dir():
+    if not args.agent_only and not LIVE.is_dir():
         sys.exit(f"no Herdr app home at {LIVE} (install Herdr first, or set HERDR_APP_HOME)")
     sys.exit({"status": status, "deploy": deploy, "extract": extract}[args.command](args))
 

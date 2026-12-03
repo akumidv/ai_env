@@ -16,7 +16,7 @@ Layout column `panel` (weight 2, min 320, max 2400, gap 8) = `panel-tabs` (34 px
 | `panel-shell` → `panel-shell-bar` + `panel-shell-term` | `panel-shell` (+ `working-folder.js`) | shared `panel-shell.dock` = `{<space>: {tabs: [{id,name,tree}], active, seq}}`, tree = `{addr}` or `{dir: "row"|"column", children}`; shared `panel-shell.addrs` |
 
 - **Where the panel looks: the active space's working folder `W`** ([left-panel.md](left-panel.md#working-folder-of-a-space-accepted-2026-11-27-built-2026-11-27)): `space.folder` when the space was made with one (space-tree's New space asks for it), else the live folder of its first terminal at its git toplevel. Files, Changes, Sessions and the dock all use it, whatever pane or dock terminal has focus (owner's choice b). `space.folder` alone was not enough before: a space made without a folder has home there, and the name follows the first terminal while the folder does not; the fallback covers that case.
-- The dock's terminals are core terminals (`hc run --keep --name ps-<space16>-<n>`), cwd = `W`. An existing dock terminal keeps its folder; the `cd` button sends it back to `W`.
+- The dock's terminals are core terminals (`hc run --keep --name ps-<space16>-<n>`), cwd = `W`. An existing dock terminal keeps its folder; the `cd` button sends it back to `W`. On a remote space the terminal is started `--on <machine> --cwd W` (a shell on that machine); the name uses the id without the machine prefix (`hostshield/sp…` → `ps-<space16>-<n>`, a slash is not allowed in a name), and the dock's error chip copies its text on click.
   The mod rewrites the stack `panel-shell-term` **in the layout file** (`writeTextFile`); never `layout.set`. `herdr_sync.py` compares that stack as a placeholder and keeps the live value.
 - `panel-shell.addrs` (the dock's terminals) has no reader since the panel shows `W`: it once made `git-panel` / `file-panel` ignore focus on dock terminals. panel-shell still writes it; dropping it is open.
 - `file-panel/link.js` handles terminal Ctrl-clicks (rule by extension in `mod.json`, layout root `link_handlers: ["file-panel"]`) and resolves relative paths against the terminal's cwd, the repo root, the space folder and their direct subfolders. A folder path (second rule in `mod.json`: no extension; `test -d` decides) is sent as `file-panel.open {dir: true}`: the tree expands to it, or it becomes the tree root when it is outside the current root; the open file stays. Not verified with a real click yet. The header's `Open` button (hidden for remote files) opens the previewed file with the system default app (macOS `open`; a Linux guest on Windows hands the file to the host's explorer when `wslpath` and `explorer.exe` exist; `xdg-open` elsewhere), next to `↗` (VS Code).
@@ -355,6 +355,89 @@ For a lock left anyway (a git killed by a crash, an agent's command cut off): wh
 red note gets **Remove index.lock** (`actions.js lockPath`: only an `index.lock` git named, a worktree's too). It deletes the file on
 the repo's machine only when it is at least `LOCK_MIN_AGE_S` (10 s) old, since a running git keeps its lock young; else the note says
 to try again. Test: `node tests/git-actions.test.mjs`.
+
+## Commit message from Qwen in Changes (accepted 2026-12-03; built 2026-12-03, not clicked live)
+
+Owner request 2026-12-03: a button in Changes runs Qwen to write the commit message, a short title and one paragraph about the changes, and the
+result goes into the message field by itself. The button is on only when there are changes and the field is empty.
+
+- **Button**: an icon button next to Commit, tooltip "Write the message with Qwen". On when the repo has changes (staged,
+  unstaged or conflicts — the same test as Commit), the field is empty (`this.message.trim() === ""`), nothing runs
+  (`busy`, `loading`) and no generation is in flight. While it runs: the spinner icon, the button off; Commit stays as it is.
+- **What it describes** — the same set Commit would commit: the staged changes when anything is staged, else everything
+  (`add -A` semantics: tracked changes plus the names of new files). Nothing is staged or written by the button.
+- **How it runs** — one `exec` on the repo's machine (`on`, as every git call of the panel), `cwd` = the repo root:
+  `bash -ic '<git diff …> | head -c 60000 | qwen --approval-mode plan --chat-recording false "<prompt>"'`.
+  - The diff goes to Qwen through a pipe on that machine, never as an argument (`exec` has no stdin, and one argument is
+    capped at 128 KB on Linux). `--stat` first, then the patch, cut at 60 KB; a cut diff is said so in the prompt.
+  - `bash -ic`: Qwen gets the project's `.env` the same way agents from the + menu do (`add-menu` `projectEnvArgv`).
+  - `--approval-mode plan`: Qwen cannot edit files or run commands. `--chat-recording false`: the run leaves no session
+    behind, so it never shows up in the Sessions tab or in `qwen --resume`.
+  - Timeout 90 s. Qwen must be installed and logged in on that machine; a remote space uses the remote Qwen.
+- **Prompt** — built in: "Write a git commit message for this diff: a title line of at most 72 characters in the
+  imperative mood, an empty line, then one paragraph of plain text (at most 5 sentences) on what changed and why; in
+  English; no lists, no Markdown, no quotes; output only the message." The owner can
+  replace it with `~/.config/herdr-app/ai_env/commit-prompt.txt` (read with `readTextFile`, like agent-list's stop prompt).
+- **The result** — Qwen's stdout, trimmed; a wrapping code fence or quotes are removed. It is put into the field
+  (`input.set_value`) only if the field is still empty when Qwen answers (the owner may have started typing meanwhile); the
+  owner then reads it and commits as usual — the button never commits.
+- **Errors** — a non-zero exit, a timeout or an empty answer become the panel's usual one-line note with the first line of
+  Qwen's stderr; `qwen` not found → "Qwen Code is not installed on <machine>".
+- **Privacy** — the diff leaves the machine for Qwen's model provider. The private-terms hooks run only on the commit itself,
+  not on this path; generation is opt-in per click, nothing runs in the background.
+- Logic (which diff, the shell line, cleaning the answer, when the button is on) in a small module with a test, like
+  `actions.js`; the panel only wires it.
+
+Decided 2026-12-03 (owner): a short title line, an empty line, then one paragraph; the model is Qwen's default.
+
+Built (`mods/git-panel/commit-ai.js`, the sparkle button `commit-ai`; test `node tests/git-commit-ai.test.mjs`). Differs from
+the design: the new files' names come right after `--stat`, before the patch, so a cut patch keeps them; with no commit yet and
+nothing staged only the new files' names are sent (nothing tracked can differ); an empty diff stops before Qwen with a note;
+the prompt is the script's `"$1"`, not a `--`-separated argument (Qwen then ignores it), and a custom prompt starting with `-` gets
+a leading space so it is not read as an option. Plan mode still lets Qwen read files in the repo (a smoke run read `.git`), and it
+loads the owner's global Qwen context; a run took 25–50 s.
+
+### Choice of the harness (accepted 2026-12-03; built 2026-12-03, not clicked live)
+
+Owner request 2026-12-03: the same button can also run Claude or Codex, the ones installed; held down it offers them; the last
+choice is remembered.
+
+- **Which harnesses**: Qwen Code, Claude Code, Codex — those found on the repo's machine (`command -v qwen claude codex` through
+  `exec` with `on`, once per machine while the panel lives). One installed → no menu, the button runs it.
+- **Model**: the middle tier where the harness has tiers, else its default. Claude: `--model sonnet`. Codex and Qwen: their own
+  default model from their settings (no model is named by the panel).
+- **The click** runs the remembered harness. **Held ≥ 0.5 s, or a right-click,** opens a small menu under the button: one row per
+  installed harness with its model (`Claude · sonnet`, `Codex · default`, `Qwen · default`), a check mark at the remembered one.
+  Picking a row runs it and remembers it. Herdr mods have no timers, so a hold opens the menu when the button is released
+  (mouse down → up after ≥ 0.5 s, measured with `Date.now()`), not while it is still pressed. The tooltip names the harness and
+  says "hold or right-click for others".
+- **Remembered** in the panel's per-viewer prefs (`localStorage` `git-panel.prefs`, a new field `commitAi`: `"qwen"` |
+  `"claude"` | `"codex"`), default `"qwen"`. If the remembered one is not installed on that machine, the first installed in the
+  order Qwen, Claude, Codex is used, without changing the remembered choice.
+- **How each runs** (the same diff, prompt and cut as above; no tools, no session left behind, nothing written):
+  - Qwen: as now, plus no tools (`--exclude-tools` for the file and shell tools), so it answers from the diff only and faster.
+  - Claude: `claude -p --model sonnet --tools "" --no-session-persistence "$1"` with the diff on stdin.
+  - Codex: `codex exec --ephemeral --sandbox read-only --skip-git-repo-check --color never -o <temp file> "$1"` with the diff on
+    stdin (Codex appends it as a `<stdin>` block); the answer is read from the temp file, then the file is removed.
+  - The exact flags are checked against each CLI's `--help` on the machine when built; all three go through `bash -ic` for the
+    project's `.env`.
+- Errors as above, with the harness's name ("Claude Code is not installed on hostshield").
+
+Built (`commit-ai.js`: `HARNESSES`, `DETECT_ARGV`, `installedHarnesses`, `chooseHarness`, `isHold`, `harnessMenu`, `aiTip`, and a
+harness id on `aiArgv` / `aiError` / `aiResult`; test `node tests/git-commit-ai.test.mjs`, with fake harnesses on a PATH that holds
+no real one). Flags checked against Qwen Code 0.29.1, Claude Code 2.1.332 and codex-cli 0.171.0; a smoke run on a one-file
+diff gave a clean message from Claude (5 s) and Codex (9 s). Differs from the design:
+- Qwen's tools go out as one word, `--exclude-tools=read_file,write_file,edit,list_directory,glob,grep_search,run_shell_command,exec,notebook_edit`
+  (the names are Qwen Code's own `ToolNames`; as separate words the array option would take the prompt too). Not smoke-run.
+- Codex's stdout is dropped (it repeats the answer among its run chatter); the answer is the `-o` file, removed by a `trap` on exit
+  (also when Codex fails or is missing).
+- The menu opens at the pointer, as the copy menu does (a hold opens it on release, with the pointer on the button). Its
+  check mark is at the harness a click would run, which is the remembered one whenever it is installed.
+- The detection runs when Changes is shown for a repo; a failed one (machine unreachable) is tried again on the next draw,
+  and while it is unknown a click runs the remembered harness. A right-click with one harness installed does nothing; a
+  hold then runs it.
+- The popup hands the pick back through shared `git-panel.commit-ai` `{harness, token, at}`, taken on the panel's 200 ms
+  request timer by the copy whose menu it was.
 
 ## Ideas not done (from the 2026-11-25 handoff)
 

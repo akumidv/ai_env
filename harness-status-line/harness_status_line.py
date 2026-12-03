@@ -6,6 +6,8 @@ and deploy them back onto a machine. Never copies whole configs - only the statu
   python3 harness_status_line.py extract [--dry-run]    # live config  -> repo   (the collect step)
   python3 harness_status_line.py deploy  [--dry-run]    # repo         -> live config (backs up what it changes)
   options: --only shared claude qwen codex mcode (or a profile name such as codex-personal)
+           --existing-only   skip a harness / profile whose home folder does not exist (a server: no ~/.codex-personal
+                             created); `shared` is this tool's own folder and is never skipped
 
 Harnesses and what is extracted (see README.md):
   shared  ~/.local/share/harness-status-line   statusline-analyze.py (all harnesses), hsl-lib.sh (bash helpers), hsl-import.sh (import another machine's transcripts)
@@ -33,8 +35,9 @@ HOME = Path(os.environ.get('HSL_HOME') or Path.home())
 STAMP = time.strftime('%Y%m%d-%H%M%S')
 
 # name = target (profile) name; harness = repo sub-folder. Repo dir: <harness>/ or <harness>/<name>/ when they differ.
+# own=True: the tool's own folder, not a harness home - created even with --existing-only.
 TARGETS = [
-    dict(name='shared', harness='shared', home='.local/share/harness-status-line',
+    dict(name='shared', harness='shared', home='.local/share/harness-status-line', own=True,
          files=['statusline-analyze.py', 'hsl-lib.sh', 'hsl-import.sh']),
     dict(name='claude', harness='claude', home='.claude',
          files=['statusline-command.sh'],
@@ -308,8 +311,16 @@ def selected(only):
     return ts
 
 
+def absent(t, existing_only):
+    """True when --existing-only is on and the target's harness home folder does not exist (never for the own folder)."""
+    return existing_only and not t.get('own') and not live_dir(t).is_dir()
+
+
 def cmd_extract(args):
     for t in selected(args.only):
+        if absent(t, args.existing_only):
+            print(f'[{t["name"]}] skipped (no {live_dir(t)})')
+            continue
         data, notes = collect(t)
         d = repo_dir(t)
         print(f'[{t["name"]}]  {live_dir(t)} -> {d.relative_to(REPO)}/')
@@ -358,6 +369,9 @@ def cmd_deploy(args):
         if not d.is_dir():
             print(f'[{t["name"]}] nothing in repo ({d.relative_to(REPO)}/) - skipped')
             continue
+        if absent(t, args.existing_only):
+            print(f'[{t["name"]}] skipped (no {live})')
+            continue
         print(f'[{t["name"]}]  {d.relative_to(REPO)}/ -> {live}')
         for name in t.get('files', []):
             src = files_dir(t) / name
@@ -401,6 +415,9 @@ def same(name, a, b):
 
 def cmd_status(args):
     for t in selected(args.only):
+        if absent(t, args.existing_only):
+            print(f'[{t["name"]}] skipped (no {live_dir(t)})')
+            continue
         d = repo_dir(t)
         data, notes = collect(t)
         print(f'[{t["name"]}]')
@@ -429,6 +446,8 @@ def main():
         p.add_argument('--only', nargs='+', metavar='NAME', help='harness or profile: claude claude-personal qwen codex codex-personal mcode')
         if name != 'status':
             p.add_argument('--dry-run', action='store_true')
+        p.add_argument('--existing-only', action='store_true',
+                       help='skip a harness / profile whose home folder does not exist (shared is never skipped)')
         p.set_defaults(fn=fn)
     args = ap.parse_args()
     args.fn(args)

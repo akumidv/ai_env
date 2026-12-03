@@ -1,0 +1,607 @@
+#!/usr/bin/env python3
+"""herdr-tmux: a tmux viewer of the Herdr spaces that live on this machine's herdr-core.
+
+Herdr is the master, tmux is only a viewer (design: ade/herdr/docs/remote.md). The script reads
+`hc ls --json` and `hc get <t> --json`, groups the live terminals by their `herdr.space` label and
+builds one tmux session per space: one window per tab terminal (`hc attach <t>`), the dock shell
+(`bash`), and unless `--bare` the space's `changes` (lazygit), `files` (fresh) and `review` (revdiff),
+each only when its program is on PATH. Nothing is written to disk; Herdr's state stays the only state.
+`new` starts a program as a core terminal with a space's `herdr.space` label and a fresh `herdr.tab`
+id, which Herdr adopts as a new tab of that space (named by its position, as an unnamed tab).
+
+Usage:
+    herdr-tmux                   list the spaces and ask which one to open
+    herdr-tmux ls                list the spaces
+    herdr-tmux <space> [--bare]  open the viewer of a space (name, id prefix or list number);
+                                 an existing viewer is rebuilt, keeping its active window; its
+                                 attached clients follow; from a viewer window (or without a
+                                 terminal) it only rebuilds, without attaching
+    herdr-tmux new <space> [--dir <folder>] [--bare] [-- <program> [args...]]
+                                 start a program (none: the machine's shell) as a new Herdr tab of
+                                 the space, in --dir, else the space's folder; the space's viewer,
+                                 if open, is rebuilt on the new tab and its clients follow
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import uuid
+from dataclasses import dataclass, field, replace
+from typing import Callable, Iterable
+
+SESSION_PREFIX = "herdr-"
+REBUILD_SUFFIX = "-rebuild"
+STATUS_ORDER = ("working", "blocked", "done", "idle")
+SPACE_LABEL = "herdr.space"
+TAB_LABEL = "herdr.tab"
+DOCK_LABEL = "herdr.panel-shell"
+WHERE_LABEL = "where"
+WHERE_SEPARATOR = " / "
+TOOL_WINDOWS = (("changes", "lazygit"), ("files", "fresh"), ("review", "revdiff"))
+NUMERIC_TAB = re.compile(r"^\d+$")
+TAB_ID_PREFIX = "tb"  # Herdr's tab ids: `tb` + 32 hex digits (a uuid4 without dashes)
+# How Herdr starts a program in a tab: through an interactive shell (it loads ~/.bashrc, the project
+# `.env` block included) that stays when the program ends, so the tab is not closed with it.
+PROGRAM_WRAPPER = '"$@"; exec "$0" -i'
+UNSAFE_SESSION_CHAR = re.compile(r"[^A-Za-z0-9_-]+")
+
+
+class UsageError(Exception):
+    """A command line or a space reference that cannot be served."""
+
+
+# ---------------------------------------------------------------- data
+
+
+@dataclass(frozen=True)
+class Terminal:
+    """One live core terminal, with what the viewer needs from `hc ls` and `hc get`."""
+
+    address: str
+    labels: dict[str, str]
+    status: str | None
+    cwd: str
+    created_ms: int
+
+
+@dataclass(frozen=True)
+class Tab:
+    """A Herdr tab on this machine: its name and its terminals in creation order."""
+
+    name: str
+    terminals: tuple[Terminal, ...]
+
+    @property
+    def created_ms(self) -> int:
+        return min(terminal.created_ms for terminal in self.terminals)
+
+
+@dataclass(frozen=True)
+class Space:
+    """A Herdr space on this machine: its tabs in tab order and its dock shell, if any."""
+
+    space_id: str
+    name: str
+    tabs: tuple[Tab, ...]
+    dock: Terminal | None = None
+
+    @property
+    def folder(self) -> str | None:
+        """The space's folder: the cwd of its first tab terminal (else of the dock shell)."""
+        if self.tabs:
+            return self.tabs[0].terminals[0].cwd or None
+        return self.dock.cwd if self.dock else None
+
+    @property
+    def terminals(self) -> tuple[Terminal, ...]:
+        return tuple(terminal for tab in self.tabs for terminal in tab.terminals)
+
+
+@dataclass(frozen=True)
+class Window:
+    """One tmux window of a viewer session."""
+
+    name: str
+    command: str
+    cwd: str | None = None
+
+
+@dataclass(frozen=True)
+class ViewerPlan:
+    """The tmux commands that build a viewer, and the window position to select at the end."""
+
+    session: str
+    commands: tuple[tuple[str, ...], ...]
+    select_position: int = 0
+
+
+@dataclass(frozen=True)
+class NewTabRequest:
+    """`herdr-tmux new`: the space reference, the folder (None: the space's), the program (empty: the shell)."""
+
+    space: str
+    folder: str | None = None
+    program: tuple[str, ...] = ()
+    bare: bool = False
+
+
+@dataclass(frozen=True)
+class RunResult:
+    code: int
+    out: str = ""
+    err: str = ""
+
+
+Runner = Callable[[list[str]], RunResult]
+
+
+# ---------------------------------------------------------------- parsing
+
+
+def parse_terminal_list(payload: str) -> list[dict]:
+    """The terminal records of `hc ls --json`: an object with `terminals`, or a bare list."""
+    data = json.loads(payload)
+    records = data.get("terminals", []) if isinstance(data, dict) else data
+    if not isinstance(records, list):
+        raise ValueError(f"hc ls --json: expected a list of terminals, got {type(records).__name__}")
+    return [record for record in records if isinstance(record, dict)]
+
+
+def status_word(value: object) -> str | None:
+    """The agent state of `hc ls` (a word) or of `hc get` (`{"app", "state"}`), else None."""
+    if isinstance(value, dict):
+        value = value.get("state")
+    return value if isinstance(value, str) and value else None
+
+
+def terminal_from_records(listed: dict, detail: dict) -> Terminal:
+    """A Terminal from its `hc ls` record and its `hc get` record."""
+    labels = detail.get("labels") or {}
+    return Terminal(
+        address=str(listed.get("address") or detail.get("address")),
+        labels={str(key): str(value) for key, value in labels.items()},
+        status=status_word(listed.get("status")) or status_word(detail.get("status")),
+        # The live folder of what runs in it (an agent's working folder) before the folder it was started in.
+        cwd=str((detail.get("foreground") or {}).get("cwd") or detail.get("cwd") or listed.get("cwd") or ""),
+        created_ms=int(detail.get("created_ms") or 0),
+    )
+
+
+def split_where(where: str | None) -> tuple[str | None, str | None]:
+    """`<space name> / <tab name>` → (space name, tab name); missing parts are None."""
+    if not where:
+        return None, None
+    space, separator, tab = where.partition(WHERE_SEPARATOR)
+    return (space.strip() or None), ((tab.strip() or None) if separator else None)
+
+
+def short_id(space_id: str) -> str:
+    return space_id[:8]
+
+
+# ---------------------------------------------------------------- grouping
+
+
+def tab_order_key(tabs: Iterable[Tab]) -> Callable[[Tab], tuple]:
+    """Herdr's default names (all `1`, `2`, …) sort by number; otherwise by creation time."""
+    tabs = list(tabs)
+    if tabs and all(NUMERIC_TAB.match(tab.name) for tab in tabs):
+        return lambda tab: (int(tab.name), tab.created_ms)
+    return lambda tab: (tab.created_ms, tab.name)
+
+
+def group_spaces(terminals: Iterable[Terminal]) -> list[Space]:
+    """The spaces of the given terminals, ordered by name; the dock shells joined by space id.
+
+    A space needs a tab terminal to be listed: a dock shell alone carries no space name and no tab."""
+    tab_terminals: dict[str, dict[str, list[Terminal]]] = {}
+    space_names: dict[str, str] = {}
+    tab_names: dict[tuple[str, str], str] = {}
+    docks: dict[str, Terminal] = {}
+    for terminal in terminals:
+        dock_ref = terminal.labels.get(DOCK_LABEL)
+        if dock_ref:
+            space_id = dock_ref.rsplit("/", 1)[-1]
+            known = docks.get(space_id)
+            if known is None or terminal.created_ms < known.created_ms:
+                docks[space_id] = terminal
+            continue
+        space_id = terminal.labels.get(SPACE_LABEL)
+        if not space_id:
+            continue
+        tab_id = terminal.labels.get(TAB_LABEL) or terminal.address
+        space_name, tab_name = split_where(terminal.labels.get(WHERE_LABEL))
+        if space_name:
+            space_names.setdefault(space_id, space_name)
+        tab_names.setdefault((space_id, tab_id), tab_name or terminal.address)
+        tab_terminals.setdefault(space_id, {}).setdefault(tab_id, []).append(terminal)
+
+    spaces = []
+    for space_id in tab_terminals:
+        tabs = [Tab(tab_names[(space_id, tab_id)], tuple(sorted(members, key=lambda t: (t.created_ms, t.address))))
+                for tab_id, members in tab_terminals.get(space_id, {}).items()]
+        tabs.sort(key=tab_order_key(tabs))
+        spaces.append(Space(space_id, space_names.get(space_id, short_id(space_id)), tuple(tabs), docks.get(space_id)))
+    spaces.sort(key=lambda space: (space.name.casefold(), space.space_id))
+    return spaces
+
+
+def find_space(spaces: list[Space], reference: str) -> Space:
+    """A space by list number, exact name (any case), or id prefix; raises UsageError otherwise."""
+    if reference.isdigit() and 1 <= int(reference) <= len(spaces):
+        return spaces[int(reference) - 1]
+    by_name = [space for space in spaces if space.name.casefold() == reference.casefold()]
+    if len(by_name) == 1:
+        return by_name[0]
+    by_id = [space for space in spaces if space.space_id.startswith(reference)]
+    if len(by_id) == 1 and not by_name:
+        return by_id[0]
+    matches = by_name or by_id
+    if matches:
+        names = ", ".join(f"{space.name} ({short_id(space.space_id)})" for space in matches)
+        raise UsageError(f"space {reference!r} is ambiguous: {names}; use the id prefix")
+    raise UsageError(f"no space {reference!r} on this machine (herdr-tmux ls lists them)")
+
+
+# ---------------------------------------------------------------- list
+
+
+def session_name(space: Space) -> str:
+    """The tmux session of a space's viewer: `herdr-<name>`, reduced to tmux-safe characters."""
+    cleaned = UNSAFE_SESSION_CHAR.sub("_", space.name).strip("_") or short_id(space.space_id)
+    return SESSION_PREFIX + cleaned
+
+
+def status_summary(space: Space) -> str:
+    """`2 working 1 done`: the agent states of the space's tab terminals, in a fixed order."""
+    counts: dict[str, int] = {}
+    for terminal in space.terminals:
+        if terminal.status:
+            counts[terminal.status] = counts.get(terminal.status, 0) + 1
+    known = [f"{counts.pop(word)} {word}" for word in STATUS_ORDER if word in counts]
+    others = [f"{count} {word}" for word, count in sorted(counts.items())]
+    return " ".join(known + others)
+
+
+def list_lines(spaces: list[Space], open_sessions: set[str]) -> list[str]:
+    """One line per space: number, name, tab count, agent states, `*` when its viewer exists."""
+    if not spaces:
+        return []
+    width = max(len(space.name) for space in spaces)
+    lines = []
+    for number, space in enumerate(spaces, 1):
+        count = len(space.tabs)
+        tabs = f"{count} tab" + ("" if count == 1 else "s")
+        mark = "*" if session_name(space) in open_sessions else " "
+        line = f"{number:>2} {mark} {space.name:<{width}}  {tabs:<7} {status_summary(space)}"
+        lines.append(line.rstrip())
+    return lines
+
+
+# ---------------------------------------------------------------- viewer plan
+
+
+def viewer_windows(space: Space, hc_path: str, tools: dict[str, str], bare: bool = False) -> list[Window]:
+    """The viewer's windows in order: tabs (split tabs → `<tab>`, `<tab>.2`, …), `bash`, then the tools.
+
+    `tools` maps a tool name (`lazygit`, `fresh`, `revdiff`) to its path; a tool not in it is skipped."""
+    windows = []
+    for tab in space.tabs:
+        for index, terminal in enumerate(tab.terminals, 1):
+            name = tab.name if index == 1 else f"{tab.name}.{index}"
+            windows.append(Window(name, attach_command(hc_path, terminal.address), terminal.cwd or None))
+    if space.dock:
+        windows.append(Window("bash", attach_command(hc_path, space.dock.address), space.dock.cwd or None))
+    if not bare:
+        for name, tool in TOOL_WINDOWS:
+            if tool in tools:
+                windows.append(Window(name, shlex.quote(tools[tool]), space.folder))
+    return windows
+
+
+def attach_command(hc_path: str, address: str) -> str:
+    return f"{shlex.quote(hc_path)} attach {shlex.quote(address)}"
+
+
+def window_args(window: Window) -> list[str]:
+    args = ["-n", window.name]
+    if window.cwd:
+        args += ["-c", window.cwd]
+    return args + [window.command]
+
+
+def viewer_plan(session: str, windows: list[Window], active_window: str | None = None) -> ViewerPlan:
+    """The tmux commands that build `session` from `windows`; select `active_window` if it is there."""
+    if not windows:
+        raise UsageError(f"session {session!r}: nothing to show (no live terminals)")
+    first, *rest = windows
+    commands = [("tmux", "new-session", "-d", "-s", session, *window_args(first))]
+    commands += [("tmux", "new-window", "-t", f"={session}:", *window_args(window)) for window in rest]
+    names = [window.name for window in windows]
+    position = names.index(active_window) if active_window in names else 0
+    return ViewerPlan(session, tuple(commands), position)
+
+
+def swap_commands(old: str, new: str, clients: Iterable[str] = ()) -> tuple[str, ...]:
+    """One tmux call that puts the rebuilt `new` session in place of `old`; the `clients` attached
+    to `old` (a phone, the workstation) are switched to `new` first, so none is detached by the kill.
+
+    It runs server-side as one sequence, so it completes even when the calling shell lives in
+    `old` and is ended by the kill."""
+    steps = [("switch-client", "-c", client, "-t", f"={new}") for client in clients]
+    steps += [("kill-session", "-t", f"={old}"), ("rename-session", "-t", f"={new}", old)]
+    command: list[str] = ["tmux"]
+    for index, step in enumerate(steps):
+        if index:
+            command.append(";")
+        command.extend(step)
+    return tuple(command)
+
+
+def caller_in_space(space: Space, environment: dict[str, str]) -> bool:
+    """The caller runs in one of the space's core terminals (a viewer window's shell is one)."""
+    caller = environment.get("HC_TERMINAL_ID")
+    addresses = {terminal.address for terminal in space.terminals}
+    if space.dock:
+        addresses.add(space.dock.address)
+    return bool(caller) and caller in addresses
+
+
+def enter_command(session: str, inside_tmux: bool) -> list[str]:
+    if inside_tmux:
+        return ["tmux", "switch-client", "-t", f"={session}"]
+    return ["tmux", "attach-session", "-t", f"={session}"]
+
+
+# ---------------------------------------------------------------- new tab
+
+
+def new_tab_id() -> str:
+    """A tab id in Herdr's own format, unknown to Herdr, so it becomes a new tab."""
+    return TAB_ID_PREFIX + uuid.uuid4().hex
+
+
+def new_tab_command(space: Space, hc_path: str, tab_id: str, folder: str, program: tuple[str, ...] = (),
+                    shell: str = "/bin/bash") -> list[str]:
+    """The `hc run` that starts `program` (empty: the machine's shell) as tab `tab_id` of `space`.
+
+    `--no-parent`: started from a viewer window, the caller is the dock shell, and a child ends with
+    its parent. `where` gets Herdr's name of an unnamed tab (its position); Herdr rewrites it on adoption."""
+    where = f"{space.name}{WHERE_SEPARATOR}{len(space.tabs) + 1}"
+    command = [hc_path, "run", "--json", "--bg", "--keep", "--no-parent", "--cwd", folder,
+               "--label", f"{SPACE_LABEL}={space.space_id}", "--label", f"{TAB_LABEL}={tab_id}",
+               "--label", f"{WHERE_LABEL}={where}"]
+    if program:
+        command += ["--", shell, "-ic", PROGRAM_WRAPPER, shell, *program]
+    return command
+
+
+def parse_new_args(argv: list[str]) -> NewTabRequest:
+    """`<space> [--dir D] [--bare] [-- program args...]` → a NewTabRequest; raises UsageError."""
+    options, program = (argv[:argv.index("--")], argv[argv.index("--") + 1:]) if "--" in argv else (argv, [])
+    folder, bare, positional = None, False, []
+    index = 0
+    while index < len(options):
+        arg = options[index]
+        if arg == "--dir":
+            if index + 1 >= len(options):
+                raise UsageError("new: --dir needs a folder")
+            folder, index = options[index + 1], index + 2
+            continue
+        if arg.startswith("--dir="):
+            folder = arg.split("=", 1)[1]
+        elif arg == "--bare":
+            bare = True
+        elif arg.startswith("-"):
+            raise UsageError(f"new: unknown option {arg!r}")
+        else:
+            positional.append(arg)
+        index += 1
+    if not positional:
+        raise UsageError("new: which space? herdr-tmux new <space> [--dir D] [-- program args...]")
+    if len(positional) > 1:
+        raise UsageError(f"new: one space, got {' '.join(positional)!r}; put the program after --")
+    if folder == "":
+        raise UsageError("new: --dir needs a folder")
+    return NewTabRequest(positional[0], folder, tuple(program), bare)
+
+
+def tab_folder(space: Space, folder: str | None) -> str:
+    """The folder of the new tab: the given one (`~` expanded, must exist), else the space's (the live
+    folder of its first terminal); raises UsageError."""
+    if folder:
+        chosen = os.path.expanduser(folder)
+        if not os.path.isdir(chosen):
+            raise UsageError(f"--dir: no folder {chosen!r}")
+        return chosen
+    if not space.folder:
+        raise UsageError(f"space {space.name!r} has no folder on this machine; pass --dir")
+    return space.folder
+
+
+# ---------------------------------------------------------------- side effects
+
+
+def run_command(argv: list[str]) -> RunResult:
+    completed = subprocess.run(argv, capture_output=True, text=True, check=False)
+    return RunResult(completed.returncode, completed.stdout, completed.stderr)
+
+
+def checked(run: Runner, argv: list[str]) -> str:
+    result = run(argv)
+    if result.code != 0:
+        raise RuntimeError(f"{shlex.join(argv)} failed ({result.code}): {result.err.strip() or result.out.strip()}")
+    return result.out
+
+
+@dataclass
+class Machine:
+    """The machine's hc and tmux, reached through an injectable runner; `tty`: stdout is a terminal."""
+
+    run: Runner = run_command
+    hc: str = "hc"
+    environment: dict[str, str] = field(default_factory=lambda: dict(os.environ))
+    tty: bool = field(default_factory=lambda: sys.stdout.isatty())
+
+    def live_terminals(self) -> list[Terminal]:
+        listed = [record for record in parse_terminal_list(checked(self.run, [self.hc, "ls", "--json"]))
+                  if record.get("state") == "live" and record.get("address")]
+        terminals = []
+        for record in listed:
+            result = self.run([self.hc, "get", str(record["address"]), "--json"])
+            if result.code != 0:
+                continue  # ended between `ls` and `get`
+            terminals.append(terminal_from_records(record, json.loads(result.out)))
+        return terminals
+
+    def tmux_sessions(self) -> set[str]:
+        result = self.run(["tmux", "list-sessions", "-F", "#{session_name}"])
+        return set(result.out.split()) if result.code == 0 else set()
+
+    def active_window(self, session: str) -> str | None:
+        result = self.run(["tmux", "display-message", "-p", "-t", f"={session}:", "#{window_name}"])
+        return result.out.strip() or None if result.code == 0 else None
+
+    def clients(self, session: str) -> list[str]:
+        """The tmux clients attached to `session` (their names, e.g. `/dev/pts/3`)."""
+        result = self.run(["tmux", "list-clients", "-t", f"={session}", "-F", "#{client_name}"])
+        return result.out.split() if result.code == 0 else []
+
+    def start(self, command: list[str]) -> str:
+        """Run an `hc run --json` command; return the new terminal's address."""
+        record = json.loads(checked(self.run, command))
+        address = record.get("address") if isinstance(record, dict) else None
+        if not address:
+            raise RuntimeError(f"{shlex.join(command)}: no address in its output {record!r}")
+        return str(address)
+
+    def build(self, plan: ViewerPlan) -> None:
+        for command in plan.commands:
+            checked(self.run, list(command))
+        ids = checked(self.run, ["tmux", "list-windows", "-t", f"={plan.session}", "-F", "#{window_id}"]).split()
+        if ids:
+            checked(self.run, ["tmux", "select-window", "-t", ids[min(plan.select_position, len(ids) - 1)]])
+
+
+def focus_on(plan: ViewerPlan, windows: list[Window], command: str | None) -> ViewerPlan:
+    """`plan` selecting the window that runs `command`, if one does; else `plan` as it is."""
+    position = next((index for index, window in enumerate(windows) if window.command == command), None)
+    return plan if command is None or position is None else replace(plan, select_position=position)
+
+
+def open_viewer(space: Space, machine: Machine, tools: dict[str, str], bare: bool,
+                select_address: str | None = None) -> str:
+    """Build (or rebuild) the viewer of `space`; return its session name.
+
+    The window attached to `select_address` is selected, if given; else the one active before."""
+    session = session_name(space)
+    windows = viewer_windows(space, machine.hc, tools, bare)
+    focus = attach_command(machine.hc, select_address) if select_address else None
+    if session not in machine.tmux_sessions():
+        machine.build(focus_on(viewer_plan(session, windows), windows, focus))
+        return session
+    building = session + REBUILD_SUFFIX
+    if building in machine.tmux_sessions():
+        checked(machine.run, ["tmux", "kill-session", "-t", f"={building}"])
+    machine.build(focus_on(viewer_plan(building, windows, machine.active_window(session)), windows, focus))
+    checked(machine.run, list(swap_commands(session, building, machine.clients(session))))
+    return session
+
+
+def available_tools(which: Callable[[str], str | None] = shutil.which) -> dict[str, str]:
+    """The tools of TOOL_WINDOWS that `which` finds, by name, with their paths."""
+    return {tool: path for _, tool in TOOL_WINDOWS if (path := which(tool))}
+
+
+def new_tab(request: NewTabRequest, machine: Machine, tools: dict[str, str]) -> str:
+    """Start the new tab of `request`; rebuild the space's viewer, if there is one, showing the new tab.
+
+    Returns the new terminal's address."""
+    space = find_space(group_spaces(machine.live_terminals()), request.space)
+    folder = tab_folder(space, request.folder)
+    address = machine.start(new_tab_command(space, machine.hc, new_tab_id(), folder, request.program))
+    what = shlex.join(request.program) if request.program else "a shell"
+    print(f"new tab of {space.name}: {address} ({what}) in {folder}")
+    session = session_name(space)
+    rebuilt = next((found for found in group_spaces(machine.live_terminals()) if found.space_id == space.space_id), None)
+    if session in machine.tmux_sessions() and rebuilt is not None:
+        open_viewer(rebuilt, machine, tools, request.bare, select_address=address)
+        print(f"viewer {session} rebuilt, on the new tab")
+    else:
+        print(f"open its viewer: herdr-tmux {space.name}")
+    return address
+
+
+def print_list(spaces: list[Space], machine: Machine) -> None:
+    lines = list_lines(spaces, machine.tmux_sessions())
+    print("\n".join(lines) if lines else "no Herdr spaces with live terminals on this machine")
+
+
+def parse_args(argv: list[str]) -> tuple[str | None, bool]:
+    """(command or space reference, bare); `None` = the interactive list."""
+    bare = "--bare" in argv
+    rest = [arg for arg in argv if arg != "--bare"]
+    unknown = [arg for arg in rest if arg.startswith("-")]
+    if unknown:
+        raise UsageError(f"unknown option {unknown[0]!r}")
+    if len(rest) > 1:
+        raise UsageError(f"one space at a time, got {' '.join(rest)!r}")
+    return (rest[0] if rest else None), bare
+
+
+def main(argv: list[str], machine: Machine | None = None) -> int:
+    options = argv[:argv.index("--")] if "--" in argv else argv
+    if any(arg in ("-h", "--help") for arg in options):
+        print(__doc__.split("Usage:", 1)[1].strip("\n"))
+        return 0
+    try:
+        request = parse_new_args(argv[1:]) if argv[:1] == ["new"] else None
+        target, bare = parse_args(argv) if request is None else ("new", request.bare)
+        hc = shutil.which("hc")
+        if machine is None:
+            if hc is None or shutil.which("tmux") is None:
+                raise UsageError("herdr-tmux needs hc and tmux on PATH")
+            machine = Machine(hc=hc)
+        if request is not None:
+            new_tab(request, machine, available_tools())
+            return 0
+        spaces = group_spaces(machine.live_terminals())
+        if target == "ls":
+            print_list(spaces, machine)
+            return 0
+        if target is None:
+            print_list(spaces, machine)
+            if not spaces:
+                return 0
+            try:
+                target = input("open (number, empty to quit): ").strip()
+            except EOFError:
+                target = ""
+            if not target:
+                return 0
+        space = find_space(spaces, target)
+        existed = session_name(space) in machine.tmux_sessions()
+        session = open_viewer(space, machine, available_tools(), bare)
+        if not machine.tty or caller_in_space(space, machine.environment):
+            # A second client from here would be nested in a viewer window (or has no terminal):
+            # the clients already attached follow the rebuild; the caller only gets the hint.
+            print(f"viewer {session} " + ("rebuilt" if existed else f"built; open it: tmux attach -t ={session}"))
+            return 0
+        command = enter_command(session, bool(machine.environment.get("TMUX")))
+        os.execvp(command[0], command)
+    except UsageError as error:
+        print(f"herdr-tmux: {error}", file=sys.stderr)
+        return 2
+    except (RuntimeError, ValueError) as error:
+        print(f"herdr-tmux: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
