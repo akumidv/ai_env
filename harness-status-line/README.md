@@ -18,7 +18,7 @@ claude/
   settings.fragment.json        # {"statusLine": {...}} from ~/.claude/settings.json
   claude-personal/              # profile ~/.claude-personal (CLAUDE_CONFIG_DIR): own fragment, same script
     settings.fragment.json
-tests/                          # python3 tests/{harness_status_line,statusline_herdr,history_writer,analyze_history,analyze_hypothesis,analyze_profile,analyze_unit,burn_table}_test.py (fake home + temp caches, never the live ones)
+tests/                          # python3 tests/{harness_status_line,history_writer,analyze_history,analyze_hypothesis,analyze_profile,analyze_unit,burn_table}_test.py (fake home + temp caches, never the live ones)
 AGENTS.md                       # agent instructions: what is here, how to continue
 docs/                           # requirements, architecture, measurements, roadmap
 qwen/
@@ -68,7 +68,7 @@ Opus 5.5 medium · ctx 270K/1M ◷ 59m · ❄.8× 4h53m 1.2× ▸1.1× 143 [140]
 | `5h 31%↑ 1h23m` | 5-hour limit and time to reset |
 | `wk 5%↑ 6d19h [→81%]` | weekly limit, time to reset, **[forecast]**: `→81%` — usage at reset time; red time — when the limit runs out before the reset |
 
-**Inside Herdr** the account-wide part (burn mode, time to the next mode change, `work`, speed, `5h`, `wk` + forecast) moves to Herdr's status bar, which shows the limits of the focused agent's account; the line keeps only the per-session part (`Opus 5.5 medium · ctx 270K/1M ◷ 59m · 143 [140] · main · ~/proj`). `HSL_FULL=1` in the environment forces the full line. The files the bar reads: `docs/architecture.md` → "Herdr summary".
+The line is the same full line inside Herdr: Herdr's status bar shows no limits.
 
 **Modes** come from measurement only (`docs/analysis-model-a2.md`): the status line shows `🔥` peak / `❄` eco only when the profile promotes a mode for the current hour; otherwise it shows **no mode, no `burn`, no time** (an hour without a mode is unknown, never "normal"). There is no published-schedule fallback. Rules and cache: `docs/architecture.md` → "Mode source".
 

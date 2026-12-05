@@ -1,4 +1,4 @@
-// Run: node ade/herdr/tests/status-bar.test.mjs   (pure logic of mods/status-bar/status.js: fake git output, agents, summaries)
+// Run: node ade/herdr/tests/status-bar.test.mjs   (pure logic of mods/status-bar/status.js: fake git output, agents)
 import assert from "node:assert/strict";
 import { copyFileSync, mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -11,7 +11,6 @@ const dir = mkdtempSync(join(tmpdir(), "status-bar-"));
 copyFileSync(join(here, "../mods/status-bar/status.js"), join(dir, "status.mjs"));
 const {
   parseGitStatus, gitKey, isForeign, profileAgents, stateOf, countAgents, nextAgent, AGENT_COLOR,
-  isClaude, limitsAgent, STALE_MS, HIDDEN_MS, visibleSummary, formatAge, segmentTip, toneKey, terminalFile, summaryFile,
 } = await import(join(dir, "status.mjs"));
 
 const MIN = 60000;
@@ -90,63 +89,5 @@ assert.equal(nextAgent(mine, "done", states, null), null, "t3 is idle by its sta
 assert.equal(nextAgent(mine, "done", {}, null).address, "t3");
 assert.equal(nextAgent([agent("t2", "s1", "blocked")], "blocked", {}, "t2").address, "t2", "a single one stays");
 assert.deepEqual(AGENT_COLOR, { working: "working", blocked: "done", done: "working", cache: "blocked" });
-
-// ---- limits: which agent, which harness
-assert.equal(isClaude({ program: { key: "claude" }, app: null }), true);
-assert.equal(isClaude({ program: { key: "agent" }, app: "claude-code" }), true);
-assert.equal(isClaude({ program: { key: "codex" }, app: "codex" }), false);
-assert.equal(isClaude(null), false);
-const focusedList = [agent("t1", "s1", "idle"), agent("t2", "s1", "idle", { focused: true })];
-assert.equal(limitsAgent(focusedList, "t1").address, "t2", "the focused one wins");
-assert.equal(limitsAgent([agent("t1", "s1", "idle"), agent("t3", "s1", "idle")], "t3").address, "t3", "else the last focused");
-assert.equal(limitsAgent([agent("t1", "s1", "idle")], "t9"), null, "the last focused is gone");
-assert.equal(limitsAgent([], null), null);
-
-// ---- summary: staleness, segments, tones
-const NOW = 1_800_000_000_000;
-const summary = (ageMs, segments) => ({ v: 1, t: (NOW - ageMs) / 1000, account: "personal", segments });
-const segs = [
-  { id: "burn", text: "◆ 1.0×", tone: "mode-normal" },
-  { id: "five", text: "5h 31% 1h23m", tone: "good", tip: "5-hour window" },
-  { id: "empty", text: "", tone: "bad" },
-  { id: "wk", text: "wk 47%", tone: "strange" },
-];
-const fresh = visibleSummary(summary(2 * MIN, segs), NOW);
-assert.equal(fresh.stale, false);
-assert.equal(fresh.account, "personal");
-assert.equal(fresh.ageMs, 2 * MIN);
-assert.deepEqual(fresh.segments.map((s) => s.id), ["burn", "five", "wk"], "empty text dropped, order kept");
-assert.deepEqual(fresh.segments[0], { id: "burn", text: "◆ 1.0×", tone: "mode-normal", tip: "" });
-assert.equal(segmentTip(fresh.segments[1], fresh), "5-hour window");
-assert.equal(segmentTip(fresh.segments[0], fresh), "");
-assert.equal(visibleSummary(summary(STALE_MS, segs), NOW).stale, false, "exactly 10 min is not stale");
-const stale = visibleSummary(summary(STALE_MS + MIN, segs), NOW);
-assert.equal(stale.stale, true);
-assert.equal(segmentTip(stale.segments[1], stale), "5-hour window · updated 11m ago");
-assert.equal(segmentTip(stale.segments[0], stale), "updated 11m ago");
-assert.notEqual(visibleSummary(summary(HIDDEN_MS, segs), NOW), null, "exactly 1 h still shows");
-assert.equal(visibleSummary(summary(HIDDEN_MS + 1000, segs), NOW), null, "older than 1 h hides");
-assert.equal(visibleSummary(summary(-5 * MIN, segs), NOW).ageMs, 0, "a clock ahead is age 0");
-assert.equal(visibleSummary(summary(MIN, [{ id: "x", text: "" }]), NOW), null, "nothing to show");
-for (const bad of [null, "x", {}, { t: 1, segments: "x" }, { segments: [] }, { t: "now", segments: segs }]) assert.equal(visibleSummary(bad, NOW), null);
-assert.equal(STALE_MS, 10 * MIN);
-assert.equal(HIDDEN_MS, 60 * MIN);
-
-assert.equal(formatAge(0), "0m");
-assert.equal(formatAge(59 * MIN + 59000), "59m");
-assert.equal(formatAge(65 * MIN), "1h05m");
-assert.equal(formatAge(-1), "0m");
-
-const tones = { none: "muted", dim: "dim", good: "ansi2", cool: "ansi6", warn: "ansi3", bad: "ansi1", "mode-eco": "ansi6", "mode-normal": "muted", "mode-peak": "ansi1" };
-for (const [tone, key] of Object.entries(tones)) assert.equal(toneKey(tone), key, tone);
-assert.equal(toneKey("strange"), "muted");
-assert.equal(toneKey("toString"), "muted", "no inherited keys");
-assert.equal(toneKey(undefined), "muted");
-
-// ---- file paths
-assert.equal(terminalFile("1000", "t32"), "/tmp/claude-sl-1000/terminals/t32.json");
-assert.equal(summaryFile({ v: 1, dir: "/tmp/claude-sl-1000" }), "/tmp/claude-sl-1000/summary.json");
-assert.equal(summaryFile({ dir: "/tmp/claude-sl-1000/personal/" }), "/tmp/claude-sl-1000/personal/summary.json");
-for (const bad of [null, {}, { dir: "relative/dir" }, { dir: 7 }, "x"]) assert.equal(summaryFile(bad), null);
 
 console.log("status-bar: ok");

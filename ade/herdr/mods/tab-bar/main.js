@@ -38,6 +38,8 @@ const RENAME_WAIT_MS = 60000; // how long a rename this mod sent waits for the p
 const SETTLE_POLL_MS = 60000; // how often stale tabs are looked for (settling is not urgent; never from render)
 const COPIED_MS = 1500; // how long the copy button shows that it copied
 const ARCHIVE_WAIT_MS = 2000; // archive waits this long after closing the tab, so the agent has exited and wrote its last record
+const CLOSE_WAIT_MS = 120000; // how long the archive waits for the tab to be gone (Herdr asks before closing a space's last tab)
+const CLOSE_POLL_MS = 500;
 const PAIRS = "tab-bar.split"; // {spaceId: {tab, dir}}: the companion of each space (pair.js)
 const PAIR_POLL_MS = 1000; // how often the pair follows the shown tab and the layout follows the pair
 const TREE_REFRESH_MS = 10000; // how often the companion tab's pane arrangement is read again while shown
@@ -583,10 +585,17 @@ export default class Tabs extends View {
   // The archive button of a marked tab (owner, 2026-11-27): the tab closes at once, its agent exits, and then the session
   // goes to the harness's own archive (`sessions.py archive`, as the Sessions panel's Archive). Archiving waits for the exit
   // so a harness writing on exit (Codex's rollout) cannot write past the move. A failure is a toast; the tab is gone anyway.
+  // The close may be asked about first (a space's last tab), so the archive waits until the tab is really gone;
+  // a cancelled close archives nothing.
   archiveTab(tabId, app, sessionId, cx) {
     run("tab.close", { id: tabId });
     if (!app || !sessionId) return;
     cx.spawn(async (cx) => {
+      const tabExists = () => spaces().some((s) => s.tabs.some((t) => t.id === tabId));
+      for (let waited = 0; tabExists(); waited += CLOSE_POLL_MS) {
+        if (waited >= CLOSE_WAIT_MS) return;
+        await cx.sleep(CLOSE_POLL_MS);
+      }
       await cx.sleep(ARCHIVE_WAIT_MS);
       try {
         const r = await exec("python3", [appHome() + SESSIONS, "archive", "--app", app, "--id", sessionId], { timeout: 30000 });
@@ -670,6 +679,7 @@ export default class Tabs extends View {
         this.selectTab(space, tab.id);
       })
       .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openOverlay({ mod: "menu", kind: "popup", width: 200, props: { tab: "tab", target: { id: tab.id, space: spaceId } } }); })
+      .on_mouse_up("middle", (_e, cx) => { cx.stop_propagation(); run("tab.close", { id: tab.id }); })
       .child(div().px(2).py(2).rounded(4).flex_none().when(Boolean(look), e => e.bg(look.tile)).child(icon));
   }
 
@@ -813,6 +823,8 @@ export default class Tabs extends View {
           else if (from === i) this.selectTab(space, c.id);
         })
         .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openOverlay({ mod: "menu", kind: "popup", width: 200, props: { tab: "tab", target: { id: c.id, space: space.id } } }); })
+        // A middle click closes the tab, as its ✕ does (owner, 2026-12-05).
+        .on_mouse_up("middle", (_e, cx) => { cx.stop_propagation(); run("tab.close", { id: c.id }); })
         // The icon is the quick-rename handle: the press does not reach the tab (no drag, no select).
         .when(Boolean(program?.icon), el => el.child(div().id(`tab-icon-${c.id}`).px(2).py(2).rounded(4).flex_none().cursor_pointer()
           .tooltip(look ? `${look.name} · rename tab` : "Rename tab")

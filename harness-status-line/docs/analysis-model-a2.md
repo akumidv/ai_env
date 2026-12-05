@@ -30,11 +30,10 @@ to verify. What stays open: the compat shape (decision 7, on the owner's go) and
 | `profile.json` | `burn_factors`, `cost_usd_*_by_mode` | add `model_scales`; `*_by_mode` → `*_by_window` keyed by candidate id; slim `burn_factors` | readers: `docs/analyses/*.py`, `hsl-import.sh` (unaffected) |
 | `measures.jsonl` | per-day cost per model + last wk | unchanged (price-table base cost) | none |
 | Status line icon / tone / `burn×`, mode cache | from L5 or the published schedule | icon only for a promoted mode; no `burn`/`next` otherwise; cache renamed `mode2` | an old cache is stale for ≤ 1 h |
-| Herdr summary ids `burn`, `next`, tones `mode-*` | `burn` shows `◆`/`·` even without a profile | absent when no mode (the contract already allows it) | keep `TONE_KEY` for one release |
 | `--burn` | reads L5 into the mode map | mode group replaced by the candidate windows | read-only |
 | Forecast and pace (`calc_rel`, `calc_bo`) | load × speed × pace | no code change (speed = 100) | safe |
 | qwen / mcode / `hsl-lib.sh` | speed load modes from `<host>/conn` | unaffected | none |
-| Tests | `tests/analyze_mode_factors_test.py`; `tests/statusline_herdr_test.py` (`burn`/`next` with no profile) | rewrite | |
+| Tests | `tests/analyze_mode_factors_test.py` | rewrite | |
 
 ## Proposed state shape
 
@@ -66,7 +65,7 @@ to verify. What stays open: the compat shape (decision 7, on the owner's go) and
 3. **5h limit:** wk only for decisions and scales; 5h as a replication check that must agree in direction (5h and wk indices differ
    and 5h resolves ≈ $2 per % against ≈ $11, so pooling lets 5h dominate; today they are pooled in `build_pairs`).
 4. **Per-model scales:** shrunk fit with the gate (recommended) or all 1 until a family clears it.
-5. **Herdr tones:** keep `mode-eco|normal|peak` in `TONE_KEY` for one release; the producer stops emitting normal.
+5. **Herdr tones:** moot since 2026-12-05 (the summary files are removed).
 6. **Between promoted windows:** nothing, or only `next` (recommended: `next` only when a mode is promoted).
 7. **Migration window:** one release writing the compat shape; drop it when the owner says every machine and profile home is redeployed.
 8. **Hourly ridge factors:** drop them from the profile (recommended); keep `derive_hourly` only as an exploratory function.

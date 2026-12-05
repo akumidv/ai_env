@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Tests for the limit-history writer of claude/statusline-command.sh: python3 tests/history_writer_test.py
 
-Same fixture style as tests/statusline_herdr_test.py: a temp folder (honours TMPDIR) with a fake HOME, HSL_RT_BASE /
+A temp folder (honours TMPDIR) with a fake HOME, HSL_RT_BASE /
 HSL_RT_COLLECT inside it, synthetic stdin JSON with rate_limits and synthetic transcripts. No analyzer is installed in the fake
 home, nothing runs in the background, and the live state (~/.local/state/harness-status-line, /tmp/claude-sl-$UID) is never touched.
 Regression: on 2026-11-26 an idle session re-appended its last rate_limits (wk 4700) every refresh; a drop of exactly RESET_DROP
@@ -19,7 +19,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 SCRIPT = HERE.parent / "claude" / "statusline-command.sh"
 LIB = HERE.parent / "shared" / "hsl-lib.sh"
-HERDR_ENV = ("HC_TERMINAL_SOCKET", "HC_TERMINAL_ID", "HSL_FULL", "CLAUDE_CONFIG_DIR", "OUT_TTL")
+CLEAN_ENV = ("CLAUDE_CONFIG_DIR", "OUT_TTL")
 LIVE_ID = "7F3A9C2E-0000-4000-8000-000000000001"      # tag: 7f3a9c2e
 OTHER_ID = "b0b0b0b0-1111-4111-8111-000000000002"
 
@@ -71,7 +71,7 @@ class HistoryWriterTest(unittest.TestCase):
         self.run_payload(payload)
 
     def run_payload(self, payload: str) -> None:
-        env = {k: v for k, v in os.environ.items() if k not in HERDR_ENV}
+        env = {k: v for k, v in os.environ.items() if k not in CLEAN_ENV}
         env.update(HOME=str(self.home), HSL_RT_BASE=str(self.rt), HSL_RT_COLLECT=str(self.tmp / "hsl"), OUT_TTL="0")
         subprocess.run(["bash", str(SCRIPT)], input=payload, env=env, capture_output=True, text=True, timeout=30, check=True)
 

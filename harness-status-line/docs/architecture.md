@@ -20,38 +20,10 @@ model · agent/worktree · context + `◷` prompt cache TTL · mode `icon burn×
 
 Mode (only while the profile promotes one for this hour, see "Mode source"): `🔥` peak (red), `❄` eco (cyan); with no mode there is no icon, no `burn`, no time. `work` — your pace (current and two previous hours, active, ÷ your usual use per active hour, profile line 7), `burn` — limit burn speed in the current mode (green <0.95, red >1.05). Separate, with no combined value. The forecast uses the speed of each remaining hour, not of the current mode. The time is to the next change of the mode (to the next mode's start, in its colour, dim; dim too when the mode ends into hours with none), right after `burn`. Speed group: `🐇` faster / `▸` normal / `🐌` slower than the models' usual speed (all sessions on the endpoint over 15 min), `spd×` (orange slower, green faster, `~` from the matrix), tokens/s [session]. Without limits there is no burn group and the time to the next load mode follows `spd×` (`connections.md`).
 
-## Herdr summary (accepted 2026-11-26)
-This section owns the format; Herdr's side (how its status bar reads and shows it) is in
-[ade/herdr/docs/central-window.md](../../ade/herdr/docs/central-window.md) "Data contract with harness-status-line".
-
-`statusline-command.sh` is **inside Herdr** when `HC_TERMINAL_SOCKET` and `HC_TERMINAL_ID` are non-empty (herdr-core sets
-them in every terminal it runs) and `HSL_FULL` is not `1`. Inside, the account-wide part (burn mode, next mode, `work`,
-speed, `5h`, `wk` + forecast) goes to Herdr's status bar, and the line shows only the per-session part: model/effort,
-`agent:`/`wt:`, `ctx` + `◷`, `t/s [session]`, git, cwd. The fallback block without `rate_limits` (`hsl_seg` + `day Σ`) is
-printed as before. Outside Herdr, or with `HSL_FULL=1`, the output and the files are exactly as without this mode.
-
-On every fresh computation of the line (not on the 15 s cached-line path; the in-Herdr line is cached apart, in
-`out-SID.h`), it writes two files, atomically (temp file in the same dir + `mv`), mode `600`, dirs `700`:
-- `$RT/terminals/<HC_TERMINAL_ID>.json` (`$RT` = `/tmp/claude-sl-$UID`; the id keeps only `[A-Za-z0-9_-]`; an id that
-  is empty after that counts as outside Herdr): `{"v":1,"t":<epoch>,"account":"<label>","dir":"<abs cache dir>"}`.
-  `account` = `default` for `~/.claude`, else the suffix after `~/.claude-` (`personal`); `dir` = the account's tmpfs
-  cache dir (`$RT` for the default account, `$RT/api.anthropic.com_claude-<name>` otherwise).
-- `<dir>/summary.json`: `{"v":1,"t":<epoch>,"account":"<label>","segments":[{"id":"…","text":"…","tone":"…","tip":"…"},…]}`.
-  Segments in display order, each only when the full line would show it; `text` = exactly what the full line shows for
-  that part, without ANSI; `tip` = a one-line explanation (may be empty). With the fallback block, `segments` is `[]`.
-
-| `id` | `text` (example) | `tone` (the colour the full line uses) |
-|---|---|---|
-| `burn` | mode icon + `burn×`: `🔥1.1×`, `❄` (no index at hand). **Absent** while no mode is promoted (no profile, `flat`, a legacy line 6, digit 1) | `burn×` green → `good`, red → `bad`, dim → `dim`; without `burn×`: `mode-eco`/`mode-peak` |
-| `next` | time to the next change of the mode: `4h22m`. **Absent** while no mode is promoted, or no change follows within the week | `mode-<next mode>`; `dim` when the mode ends into hours with none |
-| `work` | `.5×` | cyan → `cool`, orange → `warn`, uncoloured → `none` |
-| `spd` | load icon + `spd×`: `▸1.2×`, `·` (no data for this hour) | `hsl_spd_col`: orange → `warn`, green → `good`, dim → `dim` |
-| `five` | `5h 40%↑ 1h00m` (`≥` when stale) | `none` |
-| `wk` | `wk 30%↑ 3d0h` | `none` |
-| `forecast` | `[→81%]`, `[1d3h]`, `[~9d8h]`, `[∞]` | red (runs out before the reset) → `bad`, else `dim` |
-
-Tones: `none` · `dim` · `good` (green) · `cool` (cyan) · `warn` (orange) · `bad` (red) · `mode-eco` · `mode-normal` ·
-`mode-peak`. `mode-normal` is kept in the consumers for one release but the script never emits it (decision 5 of `analysis-model-a2.md`). The tone is set next to the colour decision in the script, so the thresholds live in one place.
+## Herdr
+The line is always the full line, in Herdr too (decided 2026-12-05): the account-wide part (burn mode, next mode, `work`, speed,
+`5h`, `wk` + forecast) is printed by the status line itself, and Herdr's status bar shows no limits. The in-Herdr short line,
+`HSL_FULL`, `summary.json` and `terminals/<id>.json` (accepted 2026-11-26) are removed; the line does not read `HC_TERMINAL_*`.
 
 ## Mode source (design: `analysis-model-a2.md`, slice 2 built 2026-11-27; promotion: R1 slice 5)
 A mode is shown **only when the profile says it is promoted**: line 6 = `modes` (`flat` = nothing promoted; a legacy `fit`/`prelim`/`-` or anything else = no mode, no error). Then line 5 holds the mode of each of the 168 hours of the week (digits 0 eco, 1 none, 2 peak, index = epoch hour % 168) and line 8 the hour's own burn factor ×100 (0 = none). Digit 1, no profile and every other case = **no mode**: no icon, no `burn`, no `next` — an hour without a mode is *unknown*, never "normal". There is no published-schedule fallback (the `PEAK_*` constants are gone). `burn×` = line 8 of the hour, else the mode's index from line 3 (`eco - peak`). The status line reads this once an hour (cache `mode2`: `epoch-of-next-change mode next-mode`, then `hour hour-factor`; the older `mode` file is never read). The analyzer writes the flat shape (line 6 `flat`, "Profile" below) unless a candidate window is **promoted** by the gate ("Hypotheses and promotion" below); only then is line 6 `modes`, and only the promoted windows carry a digit 0/2.
@@ -81,7 +53,7 @@ collect-state.json (+ collect-state.<connection>.json per extra account), collec
 `start`/`end` = UTC, ISO 8601, `[start, end)`; `reason` = free text. Every hour that overlaps a window is outside use: out of the 5h fit of U, `k_wk`, the outside-use median, the hypothesis segments and `--burn`/`--burn-table`; `profile.json` → `outside_use.known_windows` lists them. The entry above is the first one (R1: the 04–08 UTC excess of 2026-11-12).
 
 ## Runtime files
-`/tmp/claude-sl-$UID/{out-SID,out-SID.h,tr-*,git-*,mode2,burn,act,hist-last,lim,analyze-last,terminals/,summary.json}` (`out-SID.h`, `terminals/`, `summary.json` — inside Herdr, see "Herdr summary") (`lim` — the newest fresh limits of any session, adopted by idle ones) (`act` — hours with assistant replies, the pace window skips empty ones); `~/.local/state/harness-status-line/api.anthropic.com/{history,tokens,daily,wkreset,profile,profile.json,measures.jsonl,hypothesis.json,analyze-state.json,known-outside.json}` (`wkreset` — `rwe epoch wk_x100`: limits reset by hand (full or partial) within that weekly window; the status line counts the week from there above `wk_x100`; see requirements §3).
+`/tmp/claude-sl-$UID/{out-SID,tr-*,git-*,mode2,burn,act,hist-last,lim,analyze-last}` (`lim` — the newest fresh limits of any session, adopted by idle ones) (`act` — hours with assistant replies, the pace window skips empty ones); `~/.local/state/harness-status-line/api.anthropic.com/{history,tokens,daily,wkreset,profile,profile.json,measures.jsonl,hypothesis.json,analyze-state.json,known-outside.json}` (`wkreset` — `rwe epoch wk_x100`: limits reset by hand (full or partial) within that weekly window; the status line counts the week from there above `wk_x100`; see requirements §3).
 
 **Raw axes** (kept forever, joined by epoch; everything else is derived from them and can be recomputed differently):
 - limit axis `~/.local/state/harness-status-line/api.anthropic.com/history`: `epoch wk_x100 5h_x100 wk_reset 5h_reset [session_tag]` (5th column since 2026-11-12, `-` = unknown; 6th = the writer session's tag, the first 8 chars of its id in `[a-z0-9]`, `-` unknown, since 2026-11-27; older rows have 5 columns and stay valid), on every whole-% change + 30-min pulse; written only by a CLI status line with fresh limits (the headers of its own responses); sessions without a status line (VS Code extension) leave gaps — the usage-endpoint poll that filled them was removed on 2026-11-14 (constant `403 Request not allowed` from Cloudflare). The writers compare against `hist-last` (`/tmp/claude-sl-UID`) so that no session appends a stale lower value; a reading that would LOWER `wk` by ≥ `RESET_DROP` (a manual reset) is accepted only from a response newer than the last written sample (`c_epoch` > `hist-last` epoch; an unknown `c_epoch` counts as older), otherwise it is a stale replay and nothing is written, no `wkreset` line either. The analyzer reads the file through one loader (`read_history_rows`, rows with `stale`/`pending`/`credit`): within one `wk_reset` (and, for the 5h column, one `5h_reset`) window a row below the running maximum is a *dip*; a drop of ≥ `RESET_DROP` is a genuine reset only if the series does not come back within `RESET_DROP` of the old maximum during the next 30 min of rows (the rest of a finished window if fewer; rule a); rule b: even a drop that stays is a replay when the first later row above the plateau is exactly the old maximum, reached in one step (the writer records every whole-% step, so a real climb shows intermediate values; this catches a stale writer's constant plateau after the live one stopped); a drop in the last 30 min of the file is *pending*. Dips and pending rows are not paired (no pair bridges them), not credited and not used by the fits; `--quarantine-history` moves the dips aside;

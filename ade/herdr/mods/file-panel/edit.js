@@ -1,6 +1,8 @@
-// Editing the open file (docs/right-panel.md "Editing"): pure rules, kept apart so tests can load them.
+// Editing a file (docs/right-panel.md "Editing", "Editor and image viewer in the central window"): pure rules, kept apart
+// so tests can load them. mods/file-view edits; Files uses editBlock (why ✎ is off) and clampRange. Both mods keep a
+// byte-identical copy (mods cannot import each other; tests/file-view.test.mjs checks the copy).
 // A draft is {base, text}: `base` is the disk text the edit started from (writeTextFile's `expected`), `text` the
-// edited one. Drafts live in the copy's memory, by path, until saved or dropped; a draft equal to its base is no draft.
+// edited one. A draft lives in its file-view pane's memory until saved or dropped; a draft equal to its base is no draft.
 
 // Why the open file cannot be edited, or null when it can. `kind` is preview.js previewKind; `translated`: the RU view
 // is shown; `truncated`: only the head of the file was loaded (saving it would cut the file).

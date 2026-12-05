@@ -1,7 +1,9 @@
-// Run: node ade/herdr/tests/file-preview.test.mjs   (pure logic of mods/file-panel/preview.js, and its image copy script in sh)
+// Run: node ade/herdr/tests/file-preview.test.mjs   (pure logic of mods/file-panel/preview.js, its image copy scripts in
+// sh, and previewImage for a local and a remote file with a stand-in for herdr's exec / writeTextFile)
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdtempSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -10,7 +12,7 @@ const source = join(dirname(fileURLToPath(import.meta.url)), "../mods/file-panel
 // The mod file is a plain `.js` module without a package.json next to it: load a `.mjs` copy.
 const dir = mkdtempSync(join(tmpdir(), "file-preview-"));
 copyFileSync(source, join(dir, "preview.mjs"));
-const { previewKind, renders, withoutCode, COPY_IMAGE, SPLIT_DEFAULT, SPLIT_MIN_PX, treeHeight, treeShare, treeHeightFor, collapse, collapsedSide } = await import(join(dir, "preview.mjs"));
+const { previewKind, renders, withoutCode, COPY_IMAGE, REMOTE_IMAGE, STORE_IMAGE, REMOTE_CHUNK, MAX_REMOTE_IMAGE, TOO_LARGE, PREVIEW_DIR, previewImage, SPLIT_DEFAULT, SPLIT_MIN_PX, treeHeight, treeShare, treeHeightFor, collapse, collapsedSide } = await import(join(dir, "preview.mjs"));
 
 try {
   // previewKind / renders: images, binaries with no preview, text (Markdown and HTML render).
@@ -80,6 +82,63 @@ try {
   assert.equal(kept.length, 3, `only the newest copies stay: ${kept}`);
   assert.ok(!kept.some((n) => n.startsWith(".")), "no temporary file left");
   assert.equal(copy(join(files, "missing.png")).status, 2);
+
+  // REMOTE_IMAGE: the name stem as COPY_IMAGE hashes it, the size, exit 3 over the cap; chunks in base64 that join.
+  const remote = (...args) => spawnSync("sh", ["-c", REMOTE_IMAGE, "remote", ...args], { encoding: "utf8", maxBuffer: 64 << 20 });
+  const big = join(files, "big.png"), bytes = randomBytes(2 * REMOTE_CHUNK + 7);
+  writeFileSync(big, bytes);
+  const named = remote("name", big, String(MAX_REMOTE_IMAGE));
+  assert.equal(named.status, 0, named.stderr);
+  const [stem, size] = named.stdout.split(" ");
+  assert.equal(`${stem}.png`, copy(big, 50).stdout, "the remote name is the local copy's name");
+  assert.equal(Number(size), bytes.length);
+  assert.equal(remote("name", big, String(bytes.length - 1)).status, 3, "over the cap");
+  assert.equal(remote("name", join(files, "missing.png"), "10").status, 2);
+  const parts = [0, 1, 2].map((i) => remote("data", big, String(REMOTE_CHUNK), String(i)).stdout);
+  assert.ok(parts.every((b64) => !b64.includes("\n")), "one line each");
+  assert.ok(Buffer.from(parts.join(""), "base64").equals(bytes), "the chunks' base64 joins into the file");
+
+  // previewImage with exec / writeTextFile stand-ins (`on` is ignored: the "remote" file is local here).
+  const app = join(dir, "app2"), calls = [];
+  const io = {
+    appHome: () => app,
+    exec: async (cmd, args, opts = {}) => {
+      calls.push({ mode: args[3], on: opts.on ?? null });
+      const r = spawnSync(cmd, args, { encoding: "utf8", maxBuffer: 64 << 20 });
+      return { code: r.status, stdout: r.stdout, stderr: r.stderr };
+    },
+    writeTextFile: async (path, text, expected) => {
+      assert.equal(expected, null);
+      assert.ok(!existsSync(path), `writeTextFile(…, null) refuses an existing ${path}`);
+      writeFileSync(path, text);
+      return null;
+    },
+  };
+  const local = await previewImage(big, null, io);
+  assert.match(local, new RegExp(`^${PREVIEW_DIR}/\\d+\\.png$`));
+  assert.ok(readFileSync(join(app, local)).equals(bytes));
+  rmSync(join(app, local));
+  writeFileSync(join(app, PREVIEW_DIR, `${stem}.0.b64`), "left by a broken run");
+  calls.length = 0;
+  const shown = await previewImage(big, "box", io);
+  assert.equal(shown, local, "a remote image gets the same name");
+  assert.ok(readFileSync(join(app, shown)).equals(bytes), "decoded from the chunks");
+  assert.deepEqual(readdirSync(join(app, PREVIEW_DIR)).filter((n) => n.endsWith(".b64") || n.startsWith(".")), [], "no part or temporary file left");
+  assert.equal(calls.filter((c) => c.mode === "data").length, 3);
+  assert.ok(calls.filter((c) => c.mode === "name" || c.mode === "data").every((c) => c.on === "box"), "the remote steps run on the machine");
+  assert.ok(calls.filter((c) => c.mode === "have" || c.mode === "decode").every((c) => c.on === null), "the store steps run here");
+  calls.length = 0;
+  assert.equal(await previewImage(big, "box", io), shown);
+  assert.equal(calls.filter((c) => c.mode === "data").length, 0, "a copy already here is not sent again");
+  const empty = join(files, "empty.png");
+  writeFileSync(empty, "");
+  assert.equal(readFileSync(join(app, await previewImage(empty, "box", io))).length, 0, "an empty file");
+  await assert.rejects(previewImage(join(files, "missing.png"), "box", io), /File not found/);
+  await assert.rejects(previewImage(join(files, "missing.png"), null, io), /File not found/);
+  // Over the cap: the name step says so (the real cap is MAX_REMOTE_IMAGE).
+  const capped = { ...io, exec: (cmd, args, opts) => io.exec(cmd, args[3] === "name" ? [...args.slice(0, 5), "1"] : args, opts) };
+  await assert.rejects(previewImage(big, "box", capped), (e) => e.message === TOO_LARGE);
+  assert.equal(TOO_LARGE, "Image too large for a remote preview");
 } finally {
   rmSync(dir, { recursive: true, force: true });
 }

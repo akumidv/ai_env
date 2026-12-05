@@ -1,25 +1,19 @@
 // Clone of Herdr's `workspace-status` (0.1.18): the bottom bar of the window. Left to right: the machine, the git
-// of the active space, the agents of this window's profile by status, the limits of the focused Claude agent's
-// account, the palette hint. Design: docs/central-window.md "Status bar". Pure logic in ./status.js.
+// of the active space, the agents of this window's profile by status, the palette hint. Design: docs/central-window.md "Status bar". Pure logic in ./status.js.
 //
 // Files and exec run only from the 1 s tick (never from render), and only while the window is visible: git of the
-// active space's working folder (working-folder.js, as Files and Changes show it) on a change of that folder and every 10 s,
-// the limits summary on a change of the shown agent and every 15 s.
+// active space's working folder (working-folder.js, as Files and Changes show it) on a change of that folder and every 10 s.
 import { View, div, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { spaces, panes, agents, theme, run, window, keys, shared, exec, readTextFile, home, checking } from "herdr";
+import { spaces, panes, agents, theme, run, window, keys, shared, exec, home, checking } from "herdr";
 import {
   parseGitStatus, gitKey, profileAgents, countAgents, nextAgent, AGENT_COLOR,
-  isClaude, limitsAgent, visibleSummary, segmentTip, toneKey, terminalFile, summaryFile,
 } from "./status.js";
 import { workingFolder } from "./working-folder.js";
 
 const TICK_MS = 1000;
 const GIT_EVERY_MS = 10000;
-const LIMITS_EVERY_MS = 15000;
 const GIT_TIMEOUT_MS = 8000;
-
-const parseJson = (text) => { try { return JSON.parse(text); } catch { return null; } };
 
 // `items` with a dim dot between each two.
 const withSeparators = (items, t) => items.flatMap((el, i) => (i ? [div().text_color(t.dim).child("·"), el] : [el]));
@@ -29,11 +23,6 @@ export default class StatusBar extends View {
     this.git = null; // { key, info: parseGitStatus result | null }
     this.gitAt = 0;
     this.gitBusy = false;
-    this.limits = null; // { address, summary: parsed summary.json | null }
-    this.limitsAt = 0;
-    this.limitsBusy = false;
-    this.lastAgent = null; // address of the last agent seen focused in this window
-    this.uid = null;
     if (checking()) return;
     this.tick(cx);
     cx.timer.every(TICK_MS, (cx) => this.tick(cx));
@@ -47,19 +36,6 @@ export default class StatusBar extends View {
     const loc = space ? workingFolder(space, panes(), home()) : null;
     const key = loc ? gitKey(loc) : null;
     if (key !== (this.git?.key ?? null) || now - this.gitAt >= GIT_EVERY_MS) this.refreshGit(cx, loc, key);
-    const list = agents();
-    const focused = list.find((a) => a.focused);
-    if (focused && focused.address !== this.lastAgent) { this.lastAgent = focused.address; cx.notify(); }
-    const address = this.limitsAddress(list, sp);
-    if (address !== (this.limits?.address ?? null) || now - this.limitsAt >= LIMITS_EVERY_MS) this.refreshLimits(cx, address);
-  }
-
-  // The address whose limits are shown: a Claude agent of this computer (focused, else the last focused), else null.
-  limitsAddress(list, sp) {
-    const agent = limitsAgent(list, this.lastAgent);
-    if (!agent || !isClaude(agent)) return null;
-    const space = sp.find((s) => s.id === agent.space);
-    return space && !space.machine ? agent.address : null;
   }
 
   refreshGit(cx, loc, key) {
@@ -79,31 +55,6 @@ export default class StatusBar extends View {
       }
       this.git = { key, info };
       this.gitBusy = false;
-      cx.notify();
-    });
-  }
-
-  refreshLimits(cx, address) {
-    if (this.limitsBusy) return;
-    this.limitsAt = Date.now();
-    if (!address) { if (this.limits) { this.limits = null; cx.notify(); } return; }
-    this.limitsBusy = true;
-    cx.spawn(async (cx) => {
-      let summary = null;
-      try {
-        if (this.uid === null) {
-          const r = await exec("id", ["-u"]);
-          if (r.code === 0 && /^\d+$/.test(r.stdout.trim())) this.uid = r.stdout.trim();
-        }
-        if (this.uid !== null) {
-          const file = summaryFile(parseJson((await readTextFile(terminalFile(this.uid, address))) ?? ""));
-          if (file) summary = parseJson((await readTextFile(file)) ?? "");
-        }
-      } catch {
-        summary = null; // unreadable: the block hides until the next read
-      }
-      this.limits = { address, summary };
-      this.limitsBusy = false;
       cx.notify();
     });
   }
@@ -172,18 +123,6 @@ export default class StatusBar extends View {
     return row.children(withSeparators(shown, t));
   }
 
-  limitsBlock(t, list, sp) {
-    const address = this.limitsAddress(list, sp);
-    if (!address || this.limits?.address !== address) return null;
-    const view = visibleSummary(this.limits.summary, Date.now());
-    if (!view) return null;
-    const segments = view.segments.map((s, i) => {
-      const tip = segmentTip(s, view);
-      return div().id(`limit-${i}-${s.id}`).text_color(t[toneKey(s.tone)] ?? t.muted).when(Boolean(tip), (el) => el.tooltip(tip)).child(s.text);
-    });
-    return h_flex().gap(6).items_center().when(view.stale, (el) => el.opacity(0.5)).children(withSeparators(segments, t));
-  }
-
   render() {
     const t = theme();
     const sp = spaces();
@@ -192,12 +131,10 @@ export default class StatusBar extends View {
     const mine = profileAgents(all, shared("space.owned"));
     const label = (icon, text) => h_flex().gap(6).items_center().child(svg(`mods/workspace-chrome/${icon}.svg`).size(13)).child(text);
     const git = space ? this.gitBlock(t, workingFolder(space, panes(), home())) : null;
-    const limits = this.limitsBlock(t, all, sp);
     return h_flex().size_full().px(14).gap(16).items_center().bg(t.chrome).border_t(1).border_color(t.border).text_size(11.8).text_color(t.muted)
       .child(label(space?.machine ? "server" : "monitor", space?.machine ?? "This computer"))
       .when(Boolean(git), (el) => el.child(git))
       .child(this.agentsBlock(t, mine, shared("agent.state") ?? {}))
-      .when(Boolean(limits), (el) => el.child(limits))
       .child(div().flex_1())
       .child(div().id("palette").text_color(t.dim).on_click(() => run("app.palette")).child(this.hint(t)));
   }

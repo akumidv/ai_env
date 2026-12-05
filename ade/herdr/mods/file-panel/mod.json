@@ -9,7 +9,6 @@
     { "title": "Files: show panel", "command": "file-panel.show", "words": "files tree preview open" },
     { "title": "Files: back", "command": "file-panel.back", "words": "files preview history back" },
     { "title": "Files: search in files", "command": "file-panel.find-in-files", "words": "files search find grep ripgrep project" },
-    { "title": "Files: find in file", "command": "file-panel.find", "words": "files find search preview" },
-    { "title": "Files: save file", "command": "file-panel.save", "words": "files save write edit" }
+    { "title": "Files: find in file", "command": "file-panel.find", "words": "files find search preview" }
   ]
 }

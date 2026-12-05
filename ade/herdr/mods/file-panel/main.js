@@ -1,7 +1,8 @@
 // Files + preview: the active space's working folder (working-folder.js: its chosen folder, else its first terminal's
 // git toplevel or folder) as a tree with the selected file previewed below it.
 // Markdown and HTML render (relative links open here too) or show as source; code shows with line numbers
-// (read-only until ✎, see Editing below); images show from a copy in the app folder (preview.js COPY_IMAGE); other binaries only offer Open.
+// (read-only); images show from a copy in the app folder (preview.js previewImage; a remote one is sent over as base64);
+// other binaries only offer Open.
 // The tree/preview divider is moved only by dragging it (prefs.tree: the tree's share of the height); its ▲ / ▼
 // collapse the tree or the preview (prefs.collapsed); only a file the user asked for re-opens a collapsed preview.
 // Terminal Ctrl-clicks on file paths land here through link.js
@@ -12,26 +13,26 @@
 // above the tree and rg's matches in the tree's place; `find` (Ctrl+F, ⌕ in the preview header) finds in the open file.
 // The search also reads terminals (scopes "terminals" / "all-terminals", from a terminal's keys through panel-tabs:
 // shared "panel-tabs.find" {scope, at}); a switch above the field changes the scope.
-// Editing (edit.js; docs/right-panel.md "Editing"): ✎ in the preview header makes the code view writable, Save or Ctrl+S
-// (`save`) writes it with writeTextFile's stale check; unsaved text stays a draft in this copy's memory (this.drafts, by
-// path) across other files and spaces; a change on disk under a draft shows the conflict bar instead of reloading.
+// The central window (center.js; docs/right-panel.md "Editor and image viewer in the central window"): ✎ in the preview
+// header opens the file to edit in a `file-view` pane of the active tab, ⤢ an image at full size there; + in the header
+// makes a new file under the tree's folder and opens it there to edit. The panel itself never edits.
 // Both queries live in this copy's memory only. A press anywhere in the panel focuses it, so its keys section applies.
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, Editor, EditorState, TextView, ScrollHandle, InputState, Input } from "gpui-base";
 import { spaces, panes, terminals, hc, exec, readTextFile, writeTextFile, watchFolder, theme, settings, window, shared, setShared, run, nextCommand, home, appHome, checking, props, openOverlay, closeOverlay, notify } from "herdr";
-import { MD, HTML, previewKind, renders, withoutCode, PREVIEW_DIR, PREVIEW_KEEP, COPY_IMAGE, SPLIT_DEFAULT, treeHeight, treeShare, treeHeightFor, collapse, collapsedSide } from "./preview.js";
+import { MD, HTML, previewKind, renders, withoutCode, previewImage, SPLIT_DEFAULT, treeHeight, treeShare, treeHeightFor, collapse, collapsedSide } from "./preview.js";
 import { MENU_WIDTH, MENU_PAD, MENU_TITLE_H, MENU_ROW_H, pathMenu, hasItems, menuHeight } from "./copy-menu.js";
 import { workingFolder, fromTerminal, workingRoot } from "./working-folder.js";
 import { PROMPT, TRANSLATE, MAX_TRANSLATE_BYTES, TOOL_CALL_EXIT, STOPPED_EXIT, utf8Bytes } from "./translate.js";
 import { MAX_MATCHES, MAX_ROWS, MAX_FIND, SEARCH_TIMEOUT, SEARCH_DELAY, searchArgs, searchOutcome, lineSegments, resultRows, findOffsets, matchAt, stepMatch, lineOffset, paintWindow,
   SCOPES, TERMINAL_LINES, TERMINAL_TIMEOUT, TERMINAL_PARALLEL, scopeTerminals, regexError, matchText, terminalGroups, mapLimit, withTimeout } from "./search.js";
-import { editBlock, nextDraft, diskChange, clampRange } from "./edit.js";
+import { editBlock, clampRange } from "./edit.js";
+import { VIEW_MOD, viewKey, viewProps, centerTarget, addedView, newFilePath, NEW_FILE, EXISTS_EXIT } from "./center.js";
 
 const PER_FOLDER = 500, TOTAL = 5000, MAX_TEXT = 400000;
 const LANG = { ts: "js", tsx: "js", mts: "js", cts: "js", jsx: "js", mjs: "js", cjs: "js", toml: "yaml", yml: "yaml", jsonc: "json", json5: "json", svelte: "html", vue: "html", htm: "html", markdown: "md", mdx: "md", bash: "sh", zsh: "sh" };
-const HEADER_H = 32, DIVIDER_H = 16;
-// An open file nobody touched (pointer, wheel, keys, an open) for this long is closed like its × does; a file with unsaved
-// edits stays.
+const HEADER_H = 32, DIVIDER_H = 16, NEW_ROW_H = 52;
+// An open file nobody touched (pointer, wheel, keys, an open) for this long is closed like its × does.
 const IDLE_HIDE_MS = 5 * 60 * 1000;
 // A "panel-tabs.find" request younger than this when the copy starts is still served: the key's press may be what
 // showed Files (a copy made then starts after the request); an older one is not replayed.
@@ -110,7 +111,7 @@ export default class FilePanel extends View {
     delete this.prefs.split; // the old "Tree 35%/55%/hidden" toggle
     this.entries = new Map(); this.folders = new Set(); this.pending = new Set(); this.marks = {}; this.ignored = new Set();
     this.file = null; this.history = []; this.ahead = []; this.activeAt = Date.now();
-    this.drafts = new Map(); // path → {base, text} (edit.js)
+    this.views = new Map(); // pane id → viewKey of the file-view panes this copy opened (center.js; panes() has no props)
     this.translations = new Map(); // text → the running qwen job (a promise of the translation)
     this.bySpace = bySpaceLoad(); this.spaceId = undefined;
     this.handled = shared("file-panel.open")?.at ?? 0;
@@ -133,6 +134,11 @@ export default class FilePanel extends View {
     this.findInput = InputState.new({ placeholder: "Find in file" });
     this.findInput.on("change", (_e, cx) => { this.selectFind(this.file); cx.notify(); });
     this.findInput.on("submit", (e, cx) => this.findStep(e?.shift ? -1 : 1, cx));
+    // + in the header: the new file's name, relative to the tree's folder (null: the row is closed).
+    this.newFile = null;
+    this.newInput = InputState.new({ placeholder: "New file: name or folder/name" });
+    this.newInput.on("change", (_e, cx) => { if (this.newFile) this.newFile.error = null; cx.notify(); });
+    this.newInput.on("submit", (_e, cx) => this.createFile(cx));
     if (checking()) return;
     this.followSpace(cx);
     this.resolveRoot(cx);
@@ -145,7 +151,6 @@ export default class FilePanel extends View {
         else if (c === "show") { run("layout.show", { id: "panel" }); run("layout.select", { stack: "panel-body", child: "files" }); }
         else if (c === "find-in-files") this.openSearch(cx, "files");
         else if (c === "find") this.openFind(cx);
-        else if (c === "save") this.save(cx);
         cx.notify();
       }
     });
@@ -208,7 +213,7 @@ export default class FilePanel extends View {
 
   tick(cx) {
     const now = Date.now(), f = this.file;
-    if (f && now - this.activeAt > IDLE_HIDE_MS && !this.drafts.has(f.path) && !f.saving) this.closeFile(cx);
+    if (f && now - this.activeAt > IDLE_HIDE_MS) this.closeFile(cx);
     if (window()?.active === false || this.loading) return;
     this.followSpace(cx);
     this.resolveRoot(cx);
@@ -357,7 +362,7 @@ export default class FilePanel extends View {
     this.activeAt = Date.now();
     if (push && this.file && this.file.path !== path) { this.history.push(this.file); this.ahead = []; }
     if (this.history.length > 50) this.history.shift();
-    const f = { path, on: on ?? this.ctx?.on ?? null, line, text: null, error: null, showRu: Boolean(translated), editing: this.drafts.has(path) };
+    const f = { path, on: on ?? this.ctx?.on ?? null, line, text: null, error: null, showRu: Boolean(translated) };
     this.release();
     this.file = f;
     if (source !== undefined) f.source = source;
@@ -379,22 +384,13 @@ export default class FilePanel extends View {
     if (kind === "none") { f.error = f.on ? "No preview" : "No preview · Open shows it with the default app"; return; }
     cx.spawn(async cx => {
       try {
-        let text = await readTextFile(f.path, { on: f.on });
+        const text = await readTextFile(f.path, { on: f.on });
         if (this.file !== f) return;
-        // Under a draft the disk never replaces the editor's text: a change by someone else raises the conflict bar.
-        const draft = this.drafts.get(f.path);
-        if (draft) {
-          const change = diskChange(draft, text);
-          if (change === "saved") { this.drafts.delete(f.path); f.conflict = null; if (reload) { f.text = text; return; } }
-          else if (change === "conflict") { f.conflict = { disk: text }; if (reload) return; if (text === null) text = draft.base; }
-          else if (reload) return;
-        }
         if (text === null) { f.error = "File not found"; return; }
         if (text.includes("\0")) { f.error = "Binary file · no preview"; return; }
         if (reload && text === f.text) return;
         f.truncated = text.length > MAX_TEXT;
         f.text = f.truncated ? text.slice(0, MAX_TEXT) + "\n… (file truncated)" : text;
-        if (f.truncated) f.editing = false;
         f.error = null;
         if (!reload) this.findAt = lineOffset(f.text, f.line);
         if (f.showRu) this.cachedTranslation(f, cx);
@@ -404,20 +400,20 @@ export default class FilePanel extends View {
     });
   }
 
-  // `image()` reads only from the app folder: copy the file there (a new name per path + mtime) and show the copy.
+  // `image()` reads only from the app folder: a copy there (a new name per path + mtime; a remote image is sent over as
+  // base64 first, preview.js previewImage) is shown.
   loadImage(f, cx) {
-    if (f.on) { f.error = "Remote image · no preview"; return; }
-    const ext = f.path.split(".").pop().toLowerCase();
     cx.spawn(async cx => {
       try {
-        const r = await exec("sh", ["-c", COPY_IMAGE, "copy", f.path, `${appHome()}/${PREVIEW_DIR}`, String(PREVIEW_KEEP), ext], { timeout: 10000 });
+        const shown = await previewImage(f.path, f.on, { exec, writeTextFile, appHome });
         if (this.file !== f) return;
-        if (r.code === 2) { f.error = "File not found"; return; }
-        if (r.code !== 0 || !r.stdout) throw new Error(r.stderr.trim() || `copy exited with ${r.code}`);
-        f.image = `${PREVIEW_DIR}/${r.stdout.trim()}`;
+        f.image = shown;
         f.error = null;
-      } catch (e) { if (this.file === f) f.error = "Cannot preview this image: " + String(e?.message ?? e); }
-      finally { cx.notify(); }
+      } catch (e) {
+        if (this.file !== f) return;
+        const why = String(e?.message ?? e);
+        f.error = /^(File not found|Image too large)/.test(why) ? why : "Cannot preview this image: " + why;
+      } finally { cx.notify(); }
     });
   }
 
@@ -490,18 +486,17 @@ export default class FilePanel extends View {
   shownTranslation(f) { return f.showRu && f.ru && !f.ru.busy && f.ru.text != null ? f.ru.text : null; }
   outdatedTranslation(f) { return this.shownTranslation(f) !== null && f.ru.of !== f.text; }
 
-  // `keep`: the selection to carry over (a reload, ✎ switching the editor to writable and back).
+  // `keep`: the selection to carry over (a reload).
   makeEditor(f, keep = null) {
     this.release();
     if (this.showRendered(f)) return;
     const t = theme(), ext = f.path.includes(".") ? f.path.split(".").pop().toLowerCase() : "txt";
-    const s = settings(), value = this.shownText(f);
+    const s = settings(), value = f.text;
     this.code = EditorState.new({
-      language: LANG[ext] ?? ext, readonly: !f.editing, value, soft_wrap: this.prefs.wrap,
+      language: LANG[ext] ?? ext, readonly: true, value, soft_wrap: this.prefs.wrap,
       font_family: s.font_family,
       syntax: { keyword: t.ansi5, string: t.ansi2, comment: t.dim, function: t.ansi4, type: t.ansi3, number: t.ansi1, constant: t.ansi6, heading: t.ansi4, link: t.ansi6 },
     });
-    if (f.editing) this.code.on("change", (_e, cx) => this.edited(f, cx));
     const kept = clampRange(keep, value.length);
     if (kept) this.code.set_selected_range(kept);
     else if (f.line) {
@@ -517,80 +512,81 @@ export default class FilePanel extends View {
 
   showRendered(f) { return renders(f.path) && this.prefs.rendered && !f.source; }
 
-  // ---- editing (edit.js) -------------------------------------------------------------------
+  // ---- the central window (center.js) -----------------------------------------------------------
 
-  // The text the views show: the draft's, else the file's.
-  shownText(f) { return this.drafts.get(f.path)?.text ?? f.text; }
-
+  // Why ✎ is off for the open file (the not-editable cases of edit.js), or null.
   editBlock(f) {
     return editBlock({ on: f.on, kind: previewKind(f.path), error: f.error || f.image, loaded: f.text !== null,
-      truncated: f.truncated, translated: this.shownTranslation(f) !== null });
+      truncated: f.truncated, translated: false });
   }
 
-  // ✎: writable code view (a rendered Markdown / HTML switches to its source) and back; the draft stays either way.
-  toggleEdit(f, cx) {
-    if (!f.editing && this.editBlock(f)) return;
-    const keep = this.code?.selected_range() ?? null;
-    if (this.showRendered(f)) f.source = true;
-    f.editing = !f.editing;
-    this.makeEditor(f, keep);
-    if (f.editing) this.code?.focus(); else this.panelFocus.focus();
-    this.remember();
-    cx.notify();
-  }
-
-  edited(f, cx) {
-    if (this.file !== f || !this.code) return;
-    const d = this.drafts.get(f.path), next = nextDraft(d?.base ?? f.text, this.code.value());
-    if (next) this.drafts.set(f.path, next); else this.drafts.delete(f.path);
-    cx.notify();
-  }
-
-  save(cx) {
-    const f = this.file, d = f && this.drafts.get(f.path);
-    if (d && !f.saving) this.write(f, d.text, d.base, cx);
-  }
-
-  // writeTextFile writes only while the disk still holds `expected` (null: the file must not exist). A refusal because
-  // the disk changed raises the conflict bar; any other failure is a toast and the draft stays.
-  write(f, text, expected, cx) {
-    f.saving = true;
-    cx.spawn(async cx => {
-      try {
-        await writeTextFile(f.path, text, expected);
-        const d = this.drafts.get(f.path);
-        if (d?.text === text) this.drafts.delete(f.path); else if (d) d.base = text; // typed on while it saved
-        f.text = text; f.conflict = null;
-      } catch (e) {
-        let disk;
-        try { disk = await readTextFile(f.path); } catch { disk = undefined; }
-        if (disk !== undefined && disk !== expected) f.conflict = { disk };
-        else notify({ title: "Not saved", body: String(e?.message ?? e).slice(0, 200), level: "warning", timeout: 8000 });
-      } finally { f.saving = false; cx.notify(); }
+  // Opens `path` in a file-view pane of the active space's active tab: focuses the pane already showing it, else splits
+  // below the tab's file-view pane, else beside its terminal (center.js centerTarget).
+  openInCenter(path, on, opts, cx) {
+    const tab = spaces().find((s) => s.active)?.tabs.find((x) => x.active)?.id;
+    const all = panes(), live = new Set(all.map((p) => p.pane));
+    for (const id of [...this.views.keys()]) if (!live.has(id)) this.views.delete(id);
+    const key = viewKey(path, on), target = tab && centerTarget(all, tab, key, this.views);
+    if (!target) { notify({ title: "No tab to open the file in", body: path, level: "warning", timeout: 6000 }); return; }
+    try {
+      if (target.focus) { run("pane.focus", { pane: target.focus }); return; }
+      run("pane.split", { direction: target.direction, pane: target.split, mod: VIEW_MOD, props: viewProps(path, on, opts) });
+    } catch (e) {
+      notify({ title: "Cannot open the file", body: String(e?.message ?? e).slice(0, 200), level: "warning", timeout: 8000 });
+      return;
+    }
+    // panes() has no props: remember which file the new pane shows, once it is listed.
+    cx.spawn(async (cx) => {
+      for (let i = 0; i < 40; i++) {
+        const added = addedView(live, panes(), tab);
+        if (added) { this.views.set(added, key); return; }
+        await cx.sleep(50);
+      }
     });
   }
 
-  // Conflict bar: Reload drops the draft for the disk's text, Overwrite writes the draft over what is there now.
-  reloadFromDisk(f, cx) {
-    const disk = f.conflict?.disk, keep = this.code?.selected_range() ?? null;
-    this.drafts.delete(f.path); f.conflict = null;
-    if (disk === null || disk === undefined) { f.text = null; f.editing = false; this.release(); f.error = "File not found"; cx.notify(); return; }
-    f.text = disk;
-    this.makeEditor(f, keep);
+  // + in the header: shows the name row (again: keeps the typed name).
+  askNewFile(cx) {
+    this.newFile = { error: null, busy: false };
+    this.newInput.focus(); this.focusNew = true;
     cx.notify();
   }
 
-  overwrite(f, cx) {
-    const d = this.drafts.get(f.path);
-    if (d && !f.saving) this.write(f, d.text, f.conflict?.disk ?? null, cx);
+  closeNewFile(cx) { this.newFile = null; this.panelFocus.focus(); cx.notify(); }
+
+  // Enter in the name row: makes the file (and its folders) under the tree's folder, refused when the name exists, then
+  // opens it in the centre to edit.
+  createFile(cx) {
+    const nf = this.newFile, ctx = this.ctx;
+    if (!nf || nf.busy) return;
+    let path;
+    try { path = newFilePath(ctx?.root, this.newInput.value()); } catch (e) { nf.error = e.message; cx.notify(); return; }
+    nf.busy = true;
+    cx.spawn(async (cx) => {
+      try {
+        const r = await exec("sh", ["-c", NEW_FILE, "new", path], { on: ctx.on, timeout: 10000 });
+        if (r.code === EXISTS_EXIT) { nf.error = `${short(path)} exists already`; return; }
+        if (r.code !== 0) { nf.error = (r.stderr || "").trim() || `Cannot create the file (exit ${r.code})`; return; }
+        this.newInput.set_value("");
+        this.newFile = null;
+        this.dirty = true;
+        this.showInTree(path, cx);
+        this.openInCenter(path, ctx.on, { edit: true }, cx);
+      } catch (e) { nf.error = String(e?.message ?? e); }
+      finally { nf.busy = false; cx.notify(); }
+    });
   }
 
-  conflictBar(f, t) {
-    return h_flex().h(30).flex_none().px(8).gap(4).items_center().border_b(1).border_color(t.border).bg(t.raised).text_size(12)
-      .child(div().flex_1().min_w(0).truncate().text_color(t.ansi3).child(f.conflict.disk === null ? "Deleted on disk · your edits are not saved" : "Changed on disk · your edits are not saved"))
-      .child(this.button("fp-conflict-reload", "Reload", t, cx => this.reloadFromDisk(f, cx), { tip: "Take the disk's version and drop your edits" }))
-      .child(this.button("fp-conflict-overwrite", "Overwrite", t, cx => this.overwrite(f, cx), { tip: "Write your version over the disk's" }))
-      .child(this.button("fp-conflict-close", "×", t, cx => { f.conflict = null; cx.notify(); }, { tip: "Keep editing (Save will ask again)" }));
+  newFileRow(t) {
+    const nf = this.newFile;
+    return this.own(v_flex().id("fp-new-row").h(NEW_ROW_H).flex_none().px(8).py(4).gap(2).border_b(1).border_color(t.border).text_size(12)
+      .child(h_flex().gap(4).items_center()
+        .child(div().id("fp-new-field").flex_1().min_w(0).h(22).px(6).flex().items_center().rounded(4).border_1().border_color(nf.error ? t.ansi1 : t.accent).cursor_text()
+          .on_key_down((e, cx) => { if (e.key === "escape") { cx.stop_propagation(); this.closeNewFile(cx); } })
+          .child(Input.new(this.newInput).h_full().text_size(12).text_color(t.foreground)))
+        .child(this.button("fp-new-ok", nf.busy ? "…" : "Create", t, cx => this.createFile(cx), { disabled: nf.busy, tip: "Create the file and open it to edit (Enter)" }))
+        .child(this.button("fp-new-close", "×", t, cx => this.closeNewFile(cx), { tip: "Cancel (Escape)" })))
+      .child(div().text_size(11).text_color(nf.error ? t.ansi1 : t.dim).truncate().child(nf.error || `In ${short(this.ctx?.root) || "-"}`)));
   }
 
   back(cx) {
@@ -810,8 +806,8 @@ export default class FilePanel extends View {
     if (!f || f.error || f.image || f.text == null) return null;
     const ru = this.shownTranslation(f);
     if (ru !== null) return { view: "ru", text: ru };
-    if (rendered) return HTML.test(f.path) ? null : { view: "md", text: this.shownText(f) };
-    return this.code ? { view: "code", text: this.shownText(f) } : null;
+    if (rendered) return HTML.test(f.path) ? null : { view: "md", text: f.text };
+    return this.code ? { view: "code", text: f.text } : null;
   }
 
   // {view, matches, index} of the shown view, computed again only when the file, its text, the view or the query change.
@@ -1033,8 +1029,8 @@ export default class FilePanel extends View {
     if (ru !== null) return this.own(v_flex().id("fp-ru").flex_1().min_h(0).overflow_y_scrollbar().px(14).py(10).text_size(13)
       .child(paint(TextView.markdown(`fp-ru-${f.path}`, ru).selectable(true).on_link_click(link))));
     if (rendered) return this.own(v_flex().id("fp-md").flex_1().min_h(0).overflow_y_scrollbar().px(14).py(10).text_size(13)
-      .child(HTML.test(f.path) ? TextView.html(`fp-html-${f.path}`, withoutCode(this.shownText(f))).selectable(true).on_link_click(link)
-        : paint(TextView.markdown(`fp-md-${f.path}`, this.shownText(f)).selectable(true).on_link_click(link))));
+      .child(HTML.test(f.path) ? TextView.html(`fp-html-${f.path}`, withoutCode(f.text)).selectable(true).on_link_click(link)
+        : paint(TextView.markdown(`fp-md-${f.path}`, f.text).selectable(true).on_link_click(link))));
     if (this.code) return this.own(v_flex().id("fp-code").flex_1().min_h(0)
       .child(Editor.new(this.code).font_family(s.font_family).text_size(Math.max(11, (s.font_size ?? 14) - 2)).flex_1().min_h(0)));
     return hint("…");
@@ -1045,18 +1041,17 @@ export default class FilePanel extends View {
     const ruShown = this.shownTranslation(f) !== null, ruBusy = Boolean(f.showRu && f.ru?.busy), ruOld = this.outdatedTranslation(f);
     const name = f.path.split("/").pop(), dir = short(dirname(f.path));
     const found = this.findOpen ? this.findState(f, rendered) : null;
-    const dirty = this.drafts.has(f.path), blocked = previewKind(f.path) === "text" ? this.editBlock(f) : null;
+    const kind = previewKind(f.path), blocked = kind === "text" ? this.editBlock(f) : null;
     return v_flex().flex_1().min_h(0)
       .child(h_flex().h(30).flex_none().px(8).gap(4).items_center().border_b(1).border_color(t.border).text_size(12)
         .child(this.button("fp-back", "←", t, cx => this.back(cx), { tip: "Back", disabled: !this.history.length }))
         .child(this.button("fp-fwd", "→", t, cx => this.forward(cx), { tip: "Forward", disabled: !this.ahead.length }))
-        .when(dirty, e => e.child(div().flex_none().text_color(t.ansi3).tooltip("Unsaved changes").child("●")))
         .child(div().flex_none().font_semibold().max_w(240).truncate().child(name))
         .when(Boolean(f.line), e => e.child(div().flex_none().text_color(t.ansi4).child(`:${f.line}`)))
         .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).tooltip(f.path || "-").child(dir))
         .when(renders(f.path) && !ruShown, e => e.child(this.button("fp-mode", rendered ? "Source" : "Rendered", t, cx => {
           f.source = rendered;
-          if (!rendered) { this.setPrefs({ rendered: true }); f.editing = false; }
+          if (!rendered) this.setPrefs({ rendered: true });
           this.makeEditor(f); this.remember(); cx.notify();
         }, { tip: rendered ? `Show the ${what} source` : `Render the ${what}` })))
         .when(MD.test(f.path) && f.text !== null && !f.error, e => e.child(this.button("fp-ru",
@@ -1066,16 +1061,16 @@ export default class FilePanel extends View {
         .when(ruOld, e => e.child(this.button("fp-ru-again", "↻", t, cx => { this.translate(f, cx); cx.notify(); },
           { tip: "The file changed after this translation: translate it again" })))
         .when(!rendered && !ruShown && previewKind(f.path) === "text", e => e.child(this.button("fp-wrap", "Wrap", t, cx => { this.setPrefs({ wrap: !this.prefs.wrap }); this.code?.set_soft_wrap(this.prefs.wrap); cx.notify(); }, { active: this.prefs.wrap, tip: "Wrap long lines" })))
-        .when(previewKind(f.path) === "text", e => e.child(this.button("fp-edit", "✎", t, cx => this.toggleEdit(f, cx),
-          { active: f.editing, disabled: !f.editing && Boolean(blocked), tip: f.editing ? "Stop editing (unsaved changes stay)" : blocked || "Edit this file" })))
-        .when(dirty, e => e.child(this.button("fp-save", f.saving ? "Saving…" : "Save", t, cx => this.save(cx), { disabled: f.saving, tip: "Save (Ctrl+S)" })))
+        .when(kind === "text", e => e.child(this.button("fp-edit", "✎", t, cx => this.openInCenter(f.path, f.on, { line: f.line, edit: true }, cx),
+          { disabled: Boolean(blocked), tip: blocked || "Edit in the central window, beside the terminal" })))
+        .when(kind === "image" && Boolean(f.image), e => e.child(this.button("fp-expand", "⤢", t, cx => this.openInCenter(f.path, f.on, {}, cx),
+          { tip: "Open at full size in the central window" })))
         .child(this.button("fp-find", "⌕", t, cx => this.openFind(cx, true), { active: this.findOpen, tip: "Find in this file (Ctrl+F)" }))
         .child(this.button("fp-changes", "Changes", t, () => this.openInChanges(f), { tip: "Show this file's changes in Changes" }))
         .child(this.button("fp-reveal", "⌖", t, cx => this.showInTree(f.path, cx), { tip: "Show in the tree" }))
         .when(!f.on, e => e.child(this.button("fp-open", "Open", t, () => this.openDefault(f), { tip: "Open with the default app (an .html in the browser, an image in the viewer)" })))
         .child(this.button("fp-ext", "↗", t, () => this.openExternal(f), { tip: "Open in VS Code (code -g)" }))
         .child(this.button("fp-close", "×", t, cx => this.closeFile(cx), { tip: "Close the preview" })))
-      .when(Boolean(f.conflict) && dirty, e => e.child(this.conflictBar(f, t)))
       .when(this.findOpen, e => e.child(this.findRow(t, found)))
       .child(this.previewBody(f, t, rendered, found));
   }
@@ -1099,8 +1094,8 @@ export default class FilePanel extends View {
 
   // ---- divider: the only thing that moves the split or collapses a side ----------------------
 
-  // The height the tree and the preview share: the panel minus its border, header and the divider.
-  room() { return this.h - 2 - HEADER_H - DIVIDER_H; }
+  // The height the tree and the preview share: the panel minus its border, header (and the new file's row) and the divider.
+  room() { return this.h - 2 - HEADER_H - (this.newFile ? NEW_ROW_H : 0) - DIVIDER_H; }
 
   // A press starts a drag (followed by the panel's window-wide move / release handlers); a double-click
   // resets to the default split with both sides shown.
@@ -1181,10 +1176,13 @@ export default class FilePanel extends View {
     // A field asked to focus before it was drawn takes the keyboard now.
     if (this.focusSearch) { this.focusSearch = false; if (this.search.open) this.searchInput.focus(); }
     if (this.focusFind) { this.focusFind = false; if (this.findOpen) this.findInput.focus(); }
+    if (this.focusNew) { this.focusNew = false; if (this.newFile) this.newInput.focus(); }
     const t = theme(), f = this.file, room = this.room();
-    // The same split with or without an open file; during a drag the pointer decides (both sides shown).
-    const treeH = this.drag?.now != null ? treeHeight(this.drag.now / room, room) : treeHeightFor(this.prefs.collapsed, this.prefs.tree, room);
-    const showPreview = this.drag?.now != null || this.prefs.collapsed !== "preview";
+    // No open file: the preview collapses and the tree takes the full height, without the divider (owner, 2026-12-05);
+    // the saved split comes back with the next file. During a drag the pointer decides (both sides shown).
+    const empty = !f && !this.drag;
+    const treeH = empty ? room + DIVIDER_H : this.drag?.now != null ? treeHeight(this.drag.now / room, room) : treeHeightFor(this.prefs.collapsed, this.prefs.tree, room);
+    const showPreview = !empty && (this.drag?.now != null || this.prefs.collapsed !== "preview");
     return v_flex().id("file-panel").track_focus(this.panelFocus).size_full().min_h(0).rounded(10).overflow_hidden().bg(t.surface).border_1().border_color(t.border).text_color(t.foreground).text_size(13)
       .on_mouse_move(() => { this.activeAt = Date.now(); })
       .on_scroll_wheel(() => { this.activeAt = Date.now(); })
@@ -1194,9 +1192,12 @@ export default class FilePanel extends View {
       .on_window_mouse_move((e, cx) => this.dragTo(e, cx))
       .on_window_mouse_up("left", (_e, cx) => this.endDrag(cx))
       .child(h_flex().h(HEADER_H).flex_none().px(12).gap(6).items_center().border_b(1).border_color(t.border)
-        .child(div().font_semibold().child("Files")))
+        .child(div().flex_1().font_semibold().child("Files"))
+        .child(this.button("fp-new", "+", t, cx => this.askNewFile(cx), { active: Boolean(this.newFile), disabled: !this.ctx?.root || Boolean(this.ctx?.on),
+          tip: !this.ctx?.root ? "No folder" : this.ctx?.on ? "A file on another machine is read-only here" : "New file in the tree's folder (folder/name makes the folders)" })))
+      .when(Boolean(this.newFile), e => e.child(this.newFileRow(t)))
       .when(treeH > 0, e => e.child(this.treeView(t, showPreview ? treeH : null)))
-      .child(this.dividerView(t))
-      .when(showPreview, e => e.child(f ? this.previewView(t) : v_flex().flex_1().min_h(0).items_center().justify_center().text_size(12).text_color(t.dim).child("Click a file in the tree to preview it")));
+      .when(!empty, e => e.child(this.dividerView(t)))
+      .when(showPreview, e => e.child(f ? this.previewView(t) : v_flex().flex_1().min_h(0)));
   }
 }

@@ -6,12 +6,6 @@
 # Without rate_limits (API key, another endpoint) there is no burn: work× 🐌spd× t/s [session]
 # from the shared library (~/.local/share/harness-status-line/hsl-lib.sh), plus today's usage instead of 5h/wk.
 #
-# Inside Herdr (HC_TERMINAL_SOCKET and HC_TERMINAL_ID set, HSL_FULL != 1) the account-wide part (burn mode, next mode - both only with a mode,
-# work, speed, 5h, wk + forecast) goes to Herdr's status bar instead: on every fresh computation the script writes
-# $RT/terminals/<HC_TERMINAL_ID>.json (terminal -> account) and <account cache dir>/summary.json (the segments as
-# id/text/tone/tip) and prints only the per-session part: model | agent/worktree | context+cache | t/s [session] | git | cwd.
-# The fallback block without rate_limits is printed as before. Format owner: docs/architecture.md "Herdr summary".
-#
 # Diagnostics: while the flag file ~/.local/state/harness-status-line/dump-stdin exists, the raw stdin JSON of every refresh is
 # written to ~/.local/state/harness-status-line/stdin-<session tag>.json (mode 600, overwritten) - to see which fields Claude Code
 # really sends (README "Dump the raw input"). Off = one `[ -f ]` test, nothing else.
@@ -32,11 +26,6 @@ RT="${HSL_RT_BASE:-/tmp/claude-sl-$UID}"
 [ -d "$RT" ] || mkdir -m 700 "$RT" 2>/dev/null
 if [ ! -O "$RT" ] || [ -L "$RT" ]; then RT="$HOME/.local/state/harness-status-line/cache"; mkdir -p "$RT"; fi
 
-# --- inside Herdr? (herdr-core sets both in every terminal it runs; HSL_FULL=1 forces the full line) --------------
-# HERDR_TID = the terminal id, sanitised for a file name; empty = outside Herdr (output and files as without Herdr)
-HERDR_TID=""
-if [ -n "$HC_TERMINAL_SOCKET" ] && [ -n "$HC_TERMINAL_ID" ] && [ "$HSL_FULL" != 1 ]; then HERDR_TID=${HC_TERMINAL_ID//[^A-Za-z0-9_-]/}; fi
-
 # --- whole-line cache per session ------------------------------------------
 sid="x"
 stag="-"   # history row tag: the first 8 chars of the session id, [a-z0-9] only; "-" = unknown
@@ -53,7 +42,6 @@ if [ -f "$HOME/.local/state/harness-status-line/dump-stdin" ]; then
       printf '%s' "$input" > "$dump.$$" && mv -f "$dump.$$" "$dump" ) 2>/dev/null
 fi
 OUT_FILE="$RT/out-$sid"
-[ -n "$HERDR_TID" ] && OUT_FILE="$RT/out-$sid.h"   # the short in-Herdr line has its own cache ('.' never occurs in a sid)
 if [ -f "$OUT_FILE" ]; then
     { read -r ot; read -r oline; } < "$OUT_FILE"
     if [ $(( now - ${ot:-0} )) -lt "$OUT_TTL" ] && [ -n "$oline" ]; then printf '%s' "$oline"; exit 0; fi
@@ -178,23 +166,6 @@ fmt_until() {  # compact time until epoch/ISO $1; hours rounded up beyond a day
         hrs=$(( (left + 3599) / 3600 )); printf -v REPLY '%dd%dh' $(( hrs / 24 )) $(( hrs % 24 ))
     elif [ "$left" -ge 3600 ]; then printf -v REPLY '%dh%02dm' $(( left / 3600 )) $(( left % 3600 / 60 ))
     else printf -v REPLY '%dm' $(( left / 60 )); fi
-}
-# Herdr summary (only inside Herdr): SUM = the account-wide segments as JSON objects, in display order
-SUM=(); MODE_NAME=(eco none peak)
-strip_ansi() {   # text without the ANSI colour sequences
-    local s=$1 pre
-    while [[ $s == *"$E["* ]]; do pre=${s%%"$E["*}; s=${s#*"$E["}; s=$pre${s#*m}; done
-    REPLY=$s
-}
-json_esc() {     # a JSON string body: \ and " escaped, newlines/tabs -> space, other control characters dropped
-    local s=${1//\\/\\\\}
-    s=${s//\"/\\\"}; s=${s//$'\n'/ }; s=${s//$'\t'/ }; s=${s//[[:cntrl:]]/}
-    REPLY=$s
-}
-sum_add() {      # ID TEXT_WITH_ANSI TONE TIP -> one segment appended to SUM
-    local txt
-    strip_ansi "$2"; json_esc "$REPLY"; txt=$REPLY; json_esc "$4"
-    SUM+=("{\"id\":\"$1\",\"text\":\"$txt\",\"tone\":\"$3\",\"tip\":\"$REPLY\"}")
 }
 
 # --- context window usage -------------------------------------------------
@@ -588,69 +559,48 @@ fi
 # Order: burn icon + burn× + time to the next mode change | work× (mine) | speed icon + spd× + tokens/s.
 # Without a mode: work× 🐌spd× t/s. Without burn (no limits): the same. spd× = this session's t/s (5 min) ÷ the model's median, else all sessions 15 min.
 bseg=""
-# tones of the Herdr summary follow the colour chosen here: t_burn (burn), t_work (work), t_fc (forecast)
 if [ "$cur_mode" -ne 1 ]; then
     bseg=${M_ICON[$cur_mode]}
-    t_burn="mode-${MODE_NAME[$cur_mode]}"; tip="${MODE_NAME[$cur_mode]} mode"
     if [ -n "$mf" ]; then
         fmt_x "$mf"
-        if [ "$mf" -lt 95 ]; then bc="${E}[32m"; t_burn=good; elif [ "$mf" -gt 105 ]; then bc="${E}[31m"; t_burn=bad; else bc="${E}[2m"; t_burn=dim; fi
+        if [ "$mf" -lt 95 ]; then bc="${E}[32m"; elif [ "$mf" -gt 105 ]; then bc="${E}[31m"; else bc="${E}[2m"; fi
         bseg="$bseg$bc$REPLY×$R"
-        tip="$tip: the limit burns $REPLY× vs normal"
     fi
-    [ -n "$HERDR_TID" ] && sum_add burn "$bseg" "$t_burn" "$tip"
     if [ "$next_mode" != "-" ]; then
         fmt_secs "$until_next"; nx=$REPLY
         bseg="$bseg ${M_DIM[$next_mode]}$nx$R"
-        if [ "$next_mode" -eq 1 ]; then t_next=dim; tip="until this mode ends"; else t_next="mode-${MODE_NAME[$next_mode]}"; tip="until ${MODE_NAME[$next_mode]} mode"; fi
-        [ -n "$HERDR_TID" ] && sum_add next "$nx" "$t_next" "$tip"
     fi
 fi
 wseg=""
 pv=${rel:-$b_mult}                                                       # no profile yet: old even-spend pace
 if [ -n "$pv" ]; then
     fmt_x "$pv"; red=150; [ -n "$mf" ] && [ "$mf" -gt 105 ] && red=125
-    if [ "$pv" -lt 75 ]; then pc="${E}[96m"; t_work=cool; elif [ "$pv" -gt "$red" ]; then pc="${E}[38;5;208m"; t_work=warn; else pc=""; t_work=none; fi
+    if [ "$pv" -lt 75 ]; then pc="${E}[96m"; elif [ "$pv" -gt "$red" ]; then pc="${E}[38;5;208m"; else pc=""; fi
     wseg="$pc$REPLY×$R"
-    [ -n "$HERDR_TID" ] && sum_add work "$wseg" "$t_work" "my pace vs my usual for these hours"
 fi
 seg=$bseg; [ -n "$wseg" ] && seg="${seg:+$seg }$wseg"
 km=${model_id#claude-}; km=${km%%[[]*}; km=${km%-[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]}   # opus-5-5
-if [ -n "$HERDR_TID" ]; then
-    # inside Herdr the speed group splits: icon + spd× -> summary (tone = the colour hsl_spd_col chose), t/s [session] -> the line
-    if [ -n "$HSL_OK" ]; then
-        hsl_spd "$ACCT" "" "$km" "$tps_w"
-        if [ -n "$REPLY" ]; then
-            case $REPLY in *"${E}[38;5;208m"*) t_spd=warn ;; *"${E}[32m"*) t_spd=good ;; *"${E}[2m"*) t_spd=dim ;; *) t_spd=none ;; esac
-            sum_add spd "$REPLY" "$t_spd" "answer speed vs usual (🐇 faster / ▸ normal / 🐌 slower)"
-        fi
-    fi
-elif [ -n "$HSL_OK" ]; then
+if [ -n "$HSL_OK" ]; then
     hsl_spd "$ACCT" "$spd_txt" "$km" "$tps_w"; [ -n "$REPLY" ] && seg="${seg:+$seg }$REPLY"
 elif [ -n "$spd_txt" ]; then seg="${seg:+$seg }${E}[33m⚡$R$spd_txt"; fi
-hsl_fb=""
 if [ -z "$five_pct$seven_pct" ] && [ -n "$HSL_OK" ]; then
     # no subscription limits in the payload: the load mode of the connection instead (no burn, no limit forecast)
     hk=$ACCT
-    if hsl_seg "$hk" "$spd_txt" "$km" "$tps_w"; then seg=$REPLY; hsl_fb=1; [ -n "$HSL_USE" ] && seg="$seg ${E}[2m·$R $HSL_USE"; fi
+    if hsl_seg "$hk" "$spd_txt" "$km" "$tps_w"; then seg=$REPLY; [ -n "$HSL_USE" ] && seg="$seg ${E}[2m·$R $HSL_USE"; fi
 fi
-if [ -z "$HERDR_TID" ] || [ -n "$hsl_fb" ]; then [ -n "$seg" ] && segments+=("$seg")   # the fallback block stays in the line, also inside Herdr
-else [ -n "$spd_txt" ] && segments+=("$spd_txt"); fi
-[ -n "$hsl_fb" ] && SUM=()
+[ -n "$seg" ] && segments+=("$seg")
 
 # --- rate limits (5h session / 7d weekly) -----------------------------------
 # lim_stale (this session idle > 10 min, other sessions may be working): the % are as of its last response -> "≥"
 lge=""; [ -n "$lim_stale" ] && lge="≥"
-tip=""; [ -n "$lim_stale" ] && tip=" (as of this session's last response)"
 if [ -n "$five_pct" ]; then
     seg="5h $lge${five_pct}%↑"
     fmt_until "$five_reset"; [ -n "$REPLY" ] && seg="$seg $REPLY"
-    if [ -n "$HERDR_TID" ]; then sum_add five "$seg" none "5-hour limit used, time to its reset$tip"; else segments+=("$seg"); fi
+    segments+=("$seg")
 fi
 if [ -n "$seven_pct" ]; then
     seg="wk $lge${seven_pct}%↑"
     fmt_until "$seven_reset"; [ -n "$REPLY" ] && seg="$seg $REPLY"
-    [ -n "$HERDR_TID" ] && sum_add wk "$seg" none "weekly limit used, time to its reset$tip"
     # [time until the weekly limit burns out]. Best: simulate the remaining half-hour slots with the
     # token-cost profile; else remaining % / last-7-days pace; until 24h of stats, this week's pace (~).
     # Red when it burns out before the weekly reset, dim otherwise.
@@ -668,19 +618,16 @@ if [ -n "$seven_pct" ]; then
         fi
         if [ -n "$s" ]; then
             if [ "$s" = inf ] || [ "$s" -ge 2592000 ]; then
-                br=${proj_txt:-∞}; approx=""; bcol="${E}[2m"; t_fc=dim
-                tip="the weekly limit lasts past its reset"; [ -n "$proj_txt" ] && tip="projected weekly use at the reset"
+                br=${proj_txt:-∞}; approx=""; bcol="${E}[2m"
             else
                 fmt_secs "$s"; br=$REPLY
-                if [ "$s" -lt $(( rwe - now )) ]; then bcol="${E}[31m"; t_fc=bad; tip="the weekly limit runs out before its reset"
-                else bcol="${E}[2m"; t_fc=dim; tip="time until the weekly limit runs out, after its reset"; fi
-                [ -n "$approx" ] && tip="$tip (rough: this week's pace so far)"
+                if [ "$s" -lt $(( rwe - now )) ]; then bcol="${E}[31m"
+                else bcol="${E}[2m"; fi
             fi
             seg="$seg ${bcol}[$approx$br]$R"
-            [ -n "$HERDR_TID" ] && sum_add forecast "${bcol}[$approx$br]$R" "$t_fc" "$tip"
         fi
     fi
-    [ -z "$HERDR_TID" ] && segments+=("$seg")
+    segments+=("$seg")
 fi
 
 # --- git branch, with [default] marker (cached 15s per directory) ---------
@@ -746,16 +693,5 @@ out=""
 for seg in "${segments[@]}"; do
     if [ -z "$out" ]; then out="$seg"; else out="$out ${E}[2m·$R $seg"; fi
 done
-if [ -n "$HERDR_TID" ]; then
-    # Herdr summary (format: docs/architecture.md "Herdr summary"), atomic (temp in the same dir + mv), files 600, dirs 700
-    umask 077
-    json_esc "${acct_name:-default}"; jl=$REPLY; json_esc "$CACHE_DIR"; jd=$REPLY
-    body=""; for s in "${SUM[@]}"; do body="${body:+$body,}$s"; done
-    sf="$CACHE_DIR/summary.json"
-    printf '{"v":1,"t":%s,"account":"%s","segments":[%s]}\n' "$now" "$jl" "$body" > "$sf.$$" && mv -f "$sf.$$" "$sf"
-    td="$RT/terminals"; [ -d "$td" ] || mkdir -m 700 "$td" 2>/dev/null
-    tf="$td/$HERDR_TID.json"
-    printf '{"v":1,"t":%s,"account":"%s","dir":"%s"}\n' "$now" "$jl" "$jd" > "$tf.$$" && mv -f "$tf.$$" "$tf"
-fi
 printf '%s\n%s\n' "$now" "$out" > "$OUT_FILE.$$" && mv "$OUT_FILE.$$" "$OUT_FILE"
 printf '%s' "$out"

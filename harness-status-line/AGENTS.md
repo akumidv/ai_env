@@ -20,7 +20,6 @@ python3 harness_status_line.py status|extract|deploy [--dry-run] [--existing-onl
 A=~/.local/share/harness-status-line/statusline-analyze.py
 bash -n ~/.claude/statusline-command.sh && python3 -I $A && python3 -I $A --collect   # check
 python3 tests/harness_status_line_test.py # the sync tool: --existing-only skips a missing harness home, never `shared`; the default still creates it (fake HSL_HOME)
-python3 tests/statusline_herdr_test.py   # the Claude line in/outside Herdr, incl. the analyzer's own flat and promoted profiles (fake home, temp caches)
 python3 tests/history_writer_test.py     # the limit-history writer (stale-replay guard, session tag; fake home)
 python3 tests/analyze_history_test.py    # the history loader, dip / persistent-reset rule, --quarantine-history (temp dirs)
 python3 tests/burn_table_test.py         # --burn-table + --burn output pinned by tests/fixtures/burn_report.golden (synthetic fake home)
@@ -36,8 +35,7 @@ Analyzer: no flag — the daily analysis of every Claude account in turn, `--acc
 | `shared/statusline-analyze.py` | the one analyzer → `~/.local/share/harness-status-line/`: Claude cost profile (flat: no hour factors until a mode is promoted) in the unit U (R1: cache-read weight + gated family multipliers, refit daily on the 5h limit; plain $ unless accepted), the weekly scale `k_wk`, time-of-day hypotheses (`hypothesis.json`); per-connection load/speed matrices; `--collect` = activity of all sessions, current `work`/`spd` |
 | `shared/hsl-lib.sh` | bash helpers sourced by all status lines (`hsl_kick`, `hsl_conn`, `hsl_seg`) |
 | `shared/hsl-import.sh` | `hsl-import.sh <host>`: rsync another machine's transcripts (same account) into `imports/<host>/`, rerun the analyzer |
-| `claude/statusline-command.sh` | the status line itself, reads JSON from stdin; opt-in raw-input capture while the flag `~/.local/state/harness-status-line/dump-stdin` exists (README "Dump the raw input"); inside Herdr writes `terminals/<id>.json` + `summary.json` for Herdr's bar (`docs/architecture.md` → "Herdr summary") |
-| `tests/statusline_herdr_test.py` | tests of the Claude line in/outside Herdr (synthetic stdin, fake home, `HSL_RT_BASE`/`HSL_RT_COLLECT` in a temp dir) |
+| `claude/statusline-command.sh` | the status line itself, reads JSON from stdin; opt-in raw-input capture while the flag `~/.local/state/harness-status-line/dump-stdin` exists (README "Dump the raw input"); the line is always full, also inside Herdr |
 | `claude/settings.fragment.json` | `statusLine` (`refreshInterval` 60) |
 | `claude/claude-personal/settings.fragment.json` | the same for `~/.claude-personal` (`CLAUDE_CONFIG_DIR` profile); the script is shared with `claude/` (`files_from`) |
 | `qwen/`, `mcode/` | status line scripts + config fragments (`ui.statusLine`; `tui.statusLine` + `tui.customStatusLine`) |

@@ -60,7 +60,7 @@ own docs: [harness-status-line/AGENTS.md](harness-status-line/AGENTS.md) (then i
 | Path | Role |
 |---|---|
 | `harness-status-line/` | status lines of Claude Code / Qwen Code / Codex / MiniMax Code + the shared analyzer (`statusline-analyze.py`, `--collect` started by the status lines); sync: `harness_status_line.py` |
-| `ade/herdr/mods/{git-panel,file-panel,session-panel,panel-shell,panel-tabs,tab-bar,add-menu,space-menu,pane-header,status-bar,space-tree,agent-list,sidebar-chrome}/` | Herdr mods → `~/.config/herdr-app/mods/` |
+| `ade/herdr/mods/{git-panel,file-panel,file-view,session-panel,panel-shell,panel-tabs,tab-bar,add-menu,space-menu,pane-header,status-bar,space-tree,agent-list,sidebar-chrome}/` | Herdr mods → `~/.config/herdr-app/mods/` |
 | `ade/herdr/AGENTS.md`, `ade/herdr/docs/{left-panel,central-window,right-panel}.md` | how to design Herdr changes + per-area design docs (left panel: machine → group → space, agent-state marks and the red cache chip after 40 min without a reply — *built* in the sidebar and the tab bar; the changed-files count already comes from Herdr, phase 3 (`±N`, "Move to group", sound) is dropped; tab bar: status marks and quick rename by the icon; two tabs side by side in the main area) |
 | `ade/herdr/layouts/my-main.json` | the Herdr layout using them → `~/.config/herdr-app/layouts/` |
 | `ade/herdr/programs.json`, `ade/herdr/program-icons/` | Herdr program table additions (Qwen Code; the tools lazygit, fresh, revdiff, LazyVim — the "Tools" group) for the + menu → every profile home, merged with the owner's personal `ai_env/programs.local.json` |

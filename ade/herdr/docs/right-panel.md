@@ -10,7 +10,7 @@ Layout column `panel` (weight 2, min 320, max 2400, gap 8) = `panel-tabs` (34 px
 | Block | Mod | State it owns |
 |---|---|---|
 | `panel-tabs` | `panel-tabs` | selects the stack child `changes` / `files` / `sessions` (`layout.select`); Changes comes first and is the default |
-| `panel-body` → `files` | `file-panel` (+ `link.js`, `preview.js`, `translate.js`, `working-folder.js`) | tree root (the active space's working folder, or a manual "up"), open file, history (back/forward) **per space** (localStorage `file-panel.spaces`: `{spaceId: {file, history, ahead, at}}`, paths only, newest 60 spaces); localStorage prefs `file-panel.prefs` (`tree`: the tree's share of the height, `collapsed`: `null`/`"tree"`/`"preview"`, `wrap`, `rendered`); image copies in `<appHome>/ai_env/preview/` (newest 20); command `file-panel.open` |
+| `panel-body` → `files` | `file-panel` (+ `link.js`, `preview.js`, `center.js`, `edit.js`, `translate.js`, `working-folder.js`); it opens `file-view` panes in the central window | tree root (the active space's working folder, or a manual "up"), open file, history (back/forward) **per space** (localStorage `file-panel.spaces`: `{spaceId: {file, history, ahead, at}}`, paths only, newest 60 spaces); localStorage prefs `file-panel.prefs` (`tree`: the tree's share of the height, `collapsed`: `null`/`"tree"`/`"preview"`, `wrap`, `rendered`); image copies in `<appHome>/ai_env/preview/` (newest 20, shared with `file-view`); in memory, the file-view panes it opened (pane id → file); command `file-panel.open` |
 | `panel-body` → `changes` | `git-panel` (+ `split.js`, `actions.js`, `sections.js`, `compare.js`, `working-folder.js`) | the repo of the active space's working folder; prefs in localStorage `git-panel.prefs` (size, wrap, mode, tab, tree, allRefs; `base`: the Branches base, a ref name or `:default`/`:current`/`:remote`; `filesShare`, `historyShare`, `compareShare`: the list's share of the height above the diff, null = default; `filesCollapsed`, `historyCollapsed`, `compareCollapsed`: `null`/`"list"`/`"diff"`); commands `git-panel.changes|history|branches|tree|list|graph-all|graph-head` |
 | `panel-body` → `sessions` | `session-panel` (+ `session-list.js`, `variant.js`, `working-folder.js`) | views This folder | All: the sessions of the current folder (the space's working folder, as Files shows it; subfolders count) in a collapsible section per harness, or every folder's as a folder tree (All); every harness (Claude per config dir when several), newest first, open ones marked, short ids (a click copies the whole id); localStorage prefs `session-panel.prefs` (`view`: `folder`/`all`, `archived`, `collapsed`: `{section key: true}`, `folders`: `{tree folder: open}`); shared `session-panel.delete`, `session-panel.prune` (the pending delete / prune the confirm dialog runs; Prune in the header: empty sessions and archived ones older than 90 days in this folder, or in all folders in the All view); command `session-panel.show`. Design: [sessions.md](sessions.md) |
 | `panel-shell` → `panel-shell-bar` + `panel-shell-term` | `panel-shell` (+ `working-folder.js`) | shared `panel-shell.dock` = `{<space>: {tabs: [{id,name,tree}], active, seq}}`, tree = `{addr}` or `{dir: "row"|"column", children}`; shared `panel-shell.addrs` |
@@ -79,7 +79,8 @@ file the user asks to see expands a collapsed preview (below).
 - The tree's height is saved as its share of the height both sides share (localStorage `file-panel.prefs.tree`), so it keeps its
   proportion when the panel resizes; each side keeps at least 60 px (`preview.js` `treeHeight` / `treeShare`, test
   `node tests/file-preview.test.mjs`).
-- The split is the same with or without an open file; with none, the preview area shows a hint.
+- With no open file the preview collapses at once: the tree takes the full height and the divider is hidden (owner, 2026-12-05).
+  The saved split and collapse prefs are not touched and come back with the next file.
 - Not verified with a real drag or chevron click yet (`herdr-app check` rendered the normal, both collapsed and drag-from-collapsed
   states, not the pointer events).
 
@@ -325,6 +326,9 @@ own cap (5000) and do not use up the marks'. Code: `mods/file-panel/main.js` (`r
 
 ## Editing the open file in Files (accepted 2026-11-29; built 2026-11-29, not verified live)
 
+Superseded 2026-12-05 by the next section: the panel no longer edits; these rules (save, drafts, the conflict bar, the not-editable
+cases) now apply in the `file-view` pane, a draft per pane instead of per path.
+
 - **Mode**: the code view (and the Markdown / HTML source) stays read-only until **✎** in the preview header; ✎ on a
   rendered Markdown / HTML switches to its source. ✎ again makes it read-only; unsaved text stays. Opening another
   file leaves the mode; coming back to a file with a draft opens it in edit mode.
@@ -343,6 +347,69 @@ own cap (5000) and do not use up the marks'. Code: `mods/file-panel/main.js` (`r
   `node tests/file-edit.test.mjs`), the rest in `main.js` (`toggleEdit`, `edited`, `save`, `write`, the conflict bar).
 - Not verified live: Ctrl+S reaching the mod while the editor has the keyboard; whether the editor's `change` event
   fires only on user edits; the undo history is lost when the editor is rebuilt (✎, a reload of an unchanged file).
+
+## Editor and image viewer in the central window (accepted 2026-12-05; built 2026-12-05)
+
+Owner, 2026-12-05: a file is edited in the central window, not in the right panel, and not as a tab of its own.
+Changes / Files / Sessions stay as they are. Of the variants offered, the owner took the editor as a pane to the right of the terminal.
+Rejected: closable file tabs in the right panel's tab strip, with the editor either in the companion slot or in the panel.
+
+- **Pane, not tab.** A new mod `file-view` runs as a Herdr mod pane. It is opened with
+  `pane.split {direction: "right", pane: <a terminal pane of the active tab>, mod: "file-view", props: {path, on, line?, edit?}}`.
+  - It lives inside the active tab. Herdr closes it (× in its `pane-header`), zooms it and saves it with the tab.
+  - tab-bar keeps labelling the tab by its lead terminal and leaves mod panes out of a pair (central-window.md "Two tabs side by side").
+  - If a `file-view` pane in that tab already shows the same path (and machine), it is focused instead of opened again.
+  - If the tab has a `file-view` pane with another file, the new one splits **down** from it, so the terminal keeps its width.
+- **What it shows.**
+  - Code and plain text: the editor (`Editor` / `EditorState`), editable at once for a local file.
+  - Markdown / HTML: rendered, with ✎ switching to the source.
+  - Images: at full size with fit / 100 % / − / +.
+  - The not-editable cases and their reasons are those of "Editing the open file in Files" (`edit.js` `editBlock`).
+- **Save and conflicts** follow "Editing the open file in Files": Ctrl+S (`keys.json` `mod:file-view` → `file-view.save`), **●** for
+  unsaved changes, `writeTextFile(path, text, expected)`, and the "Changed on disk" bar with Reload / Overwrite / ×. Each pane keeps
+  its own draft in memory.
+- **Files panel.**
+  - ✎ in the preview header opens the file in the central `file-view` with editing on. Editing inside the panel is dropped, and so are
+    its drafts. The panel stays a read-only preview.
+  - An image's header gets **⤢** (open in the centre).
+- **New file.**
+  - A **+** in the Files header asks for a name, relative to the folder the tree shows; `a/b.txt` makes the folders.
+  - The file is created empty and is refused if the name exists.
+  - It then opens in `file-view` with editing on.
+- **Remote images.** An image on another machine (`on`) is copied here before it is shown, in Files and in `file-view`.
+  - The machine sends it as base64 (`exec … {on}`, capped at 10 MB). The text is written into the preview folder and decoded
+    there, under the same `<cksum>.<ext>` naming and the keep-newest-20 rule as a local copy.
+  - Over the cap: "Image too large for a remote preview".
+
+**Built 2026-12-05.** Code: `mods/file-view/` (`main.js`, `zoom.js`: fit / 100 % / − / +; `edit.js` and `preview.js` are
+byte-identical copies of file-panel's, since mods cannot import each other: `tests/file-view.test.mjs` fails when they differ),
+`mods/file-panel/center.js` (`centerTarget`, `newFilePath`, `NEW_FILE`; test `tests/file-center.test.mjs`), `preview.js`
+`previewImage` / `REMOTE_IMAGE` / `STORE_IMAGE` (test `tests/file-preview.test.mjs`).
+
+What differs from the design:
+- **Which pane shows which file.** `panes()` gives a mod pane's id and mod name, not its props. Files keeps a map
+  `pane id → file` in its memory for the panes it opened. After a Herdr restart (or a layout switch that restarts Files),
+  the map is empty: the same file opens again in a new pane below, instead of focusing the old one.
+- **Remote image transfer.** `exec` returns at most 8 MiB of output, so a 10 MB file does not fit in one base64 answer. The machine
+  first answers the copy's name and size (exit 3 over 10 MB). Nothing more is sent when the copy is already here. Otherwise the
+  file comes in 768 KiB chunks (1 MiB of base64 each), written as `<cksum>.<i>.b64` and joined when decoded. The name is
+  COPY_IMAGE's (path + mtime), so a same-path, same-second file on two machines would share a copy.
+- **New file on another machine.** + is disabled for a remote tree ("A file on another machine is read-only here"): the new file
+  could not be edited.
+- **Keys.** `ctrl-s` → `file-panel.save` and the palette's "Files: save file" are gone. `deploy` only adds keys, so an app home
+  that already had the binding keeps it; it does nothing now. `file-view.save` is not in the palette: every shown copy gets a mod
+  command, and only the copy holding the keyboard saves, which no copy does while the palette is open.
+- **File view details.** A relative link in rendered Markdown, and ⌖ in the header, show the file in Files (`file-panel.open`).
+  Fit never scales above 100 %. A local file is watched (`watchFolder` on its folder) and also read again every 10 s while the
+  window is active. A remote one is only read every 10 s. × on the conflict bar keeps it closed until the disk changes again.
+  `mod.json` sets `focusable: true`, so `pane.go` reaches the pane.
+
+Not verified live (only `herdr-app check`, which renders the pane with no props, and the node tests):
+- `pane.split {mod: "file-view", props}`, the new pane showing up in `panes()` within 2 s (the map entry), and `pane.focus {pane}`
+  on a mod pane.
+- Ctrl+S reaching the pane while the editor has the keyboard. The EditorState `focus` / `blur` events, which decide which copy saves.
+- The image's own size, measured by an invisible copy at natural size (`on_size_change`), and the scrolling at 100 % and above.
+- A remote image end to end, and `writeTextFile` with a 1 MiB part.
 
 ## A stale index.lock (built 2026-11-29, not verified live)
 

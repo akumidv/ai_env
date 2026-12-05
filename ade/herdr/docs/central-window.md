@@ -12,11 +12,11 @@ the companion of [Two tabs side by side](#two-tabs-side-by-side-accepted-2026-11
 - `tab-bar` (`mods/tab-bar/main.js`) — a clone of the shipped `tabs` (0.1.18): the Files / Changes toggles are gone (the right panel is fixed) and `+`
   sits right after the last tab. `+` opens `add-menu` (our clone of the shipped `new-menu`), whose new tabs start in the space's working folder `W` ([below](#our-own--menu-accepted-2026-11-27-built-2026-11-27)). Per tab: program icon of its lead pane (first agent pane, else first pane), name (follows the agent's live title when
   the tab is unnamed, `clean()` strips status glyphs; an unnamed tab with no agent shows its folder, `~`-relative and cut from the left:
-  `…jects/ai_env/ade/herdr`, 22 characters after the `…`), `Z` when zoomed, the agents' **status** marks; on the active tab the ✓ (task done; on a marked tab an archive button that closes it and archives its session instead), copy session id and close buttons.
+  `…jects/ai_env/ade/herdr`, 22 characters after the `…`), `Z` when zoomed, the agents' **status** marks; on the active tab the ✓ (task done; on a marked tab an archive button that closes it and archives its session instead), copy session id and close buttons; a middle click on any tab (a settled chip too) closes it like ✕ (owner, 2026-12-05).
   A click on the icon or a double-click on the name renames in place, drag moves (`tab.move {by}`, with a ghost and an insertion marker), right-click → shipped `menu` popup,
   wheel / swipe switches tabs, window buttons on Windows/macOS.
 - `status-bar` (`mods/status-bar/main.js`, pure logic in `status.js`, test `node tests/status-bar.test.mjs`) — a clone of the shipped `workspace-status` (0.1.18):
-  machine, git of the active space, this profile's agents by status, the focused Claude agent's limits, palette hint; design in [Status bar](#status-bar-accepted-2026-11-26).
+  machine, git of the active space, this profile's agents by status, palette hint; design in [Status bar](#status-bar-accepted-2026-11-26).
   The profile filter reads `shared("space.owned")` (space-tree) with a verbatim copy of `isForeign` from `agent-list/foreign.js`.
 - `pane-header` (`mods/pane-header/main.js`) — a clone of the shipped `pane` (0.1.18); only its split buttons differ: they are the pair controls of
   [two tabs side by side](#two-tabs-side-by-side-accepted-2026-11-27-built-2026-11-27), plus *Separate the tabs*; a copy with props `{companion: true}` is the companion's header.
@@ -61,8 +61,9 @@ As built:
 
 ## Status bar (built 2026-11-26)
 
-Goal: the bottom bar shows what no other place in the window shows and turns its labels into actions; account-wide
-limits move here from the Claude Code status line when Claude runs inside Herdr.
+Goal: the bottom bar shows what no other place in the window shows and turns its labels into actions. Account-wide
+limits are **not** here: they were shown here 2026-11-26 to 2026-12-05 and went back into the Claude Code status line
+(owner: it worked badly). The status line prints the full line in Herdr too and writes no summary files.
 
 Mod `status-bar` (clone of the shipped `workspace-status`), in `my-main.json` block `status`. Left to right:
 
@@ -81,57 +82,14 @@ Mod `status-bar` (clone of the shipped `workspace-status`), in `my-main.json` bl
    Click on "needs you" / "done" / `◷` → `agent.focus` on the next such agent (cycles). `◷` counts agents whose
    `shared("agent.state")` entry has `cache` `warn`/`expired` (written by `space-tree`). Agents are filtered by the
    window's profile with the same rule as `space-tree`.
-4. **Limits of the focused agent's harness** — shown only for a harness that has them:
-   - Claude Code (`program.key === "claude"` or `app === "claude-code"`): `❄ .8× → 4h53m · work 1.2× · 🐇1.1× ·
-     5h 31% 1h23m · wk 47% 6d19h [→81%]` — the account-wide part of today's Claude status line, same glyphs and colours,
-     of that agent's own account. The mode part (`❄ .8× → 4h53m`, the `burn` and `next` segments) is there only inside
-     a mode the harness-status-line analyzer has promoted (here an eco window); with no promoted mode, the usual case
-     while the analyzer's profile is flat, the block starts at `work`.
-   - Focus not on an agent → the last focused agent of this window; none yet → the block is hidden.
-   - Other harnesses → hidden for now (Codex shows its own limits natively; Qwen / MiniMax have no limit data).
-5. **Palette hint** — as now.
-
-### Data contract with harness-status-line (accepted 2026-11-26)
-
-The Claude status-line script stays the only place that computes and formats limits, burn mode, work, speed and
-forecast; the bar only lays out what it gets. Format owner: harness-status-line
-([docs/architecture.md](../../../harness-status-line/docs/architecture.md)). Inside Herdr (below) the script writes,
-atomically (temp + `mv`), on every fresh computation of the line:
-
-- `/tmp/claude-sl-$UID/terminals/<HC_TERMINAL_ID>.json` — `{"v":1, "t":<epoch>, "account":"<label>", "dir":"<abs
-  account cache dir>"}`; `account` is `default` or the suffix after `~/.claude-` (`personal`), `dir` is the account's
-  tmpfs cache dir (`/tmp/claude-sl-$UID` for the default account, `…/<ACCT>` otherwise).
-- `<dir>/summary.json` — `{"v":1, "t":<epoch>, "account":"<label>", "segments":[{"id", "text", "tone", "tip"}…]}`;
-  `id` ∈ `burn` (mode icon + `burn×`), `next` (time to the next mode), `work`, `spd`, `five`, `wk`, `forecast`, in
-  display order, each present only when the line would show it (`burn` and `next` only while a mode is promoted);
-  `text` without ANSI; `tone` ∈ `none` / `dim` / `good` (green) / `cool` (cyan) / `warn` (orange) / `bad` (red) /
-  `mode-eco` / `mode-peak` — the same thresholds as the line, decided by the script; `tip` an optional one-line
-  explanation. The script no longer emits `mode-normal`; the bar's `TONE_KEY` keeps it for one release (decision 5 of
-  harness-status-line's `docs/analysis-model-a2.md`).
-
-The bar maps the focused agent's address → `terminals/<address>.json` → `summary.json`, so every agent shows the
-limits of its own account (`claude` vs `claude-personal`). It reads only local agents for now (a remote space's
-agent → block hidden). Older than 10 min → dimmed with the age in the tooltip; older than 1 h → hidden.
-
-### Claude status line inside Herdr (accepted 2026-11-26)
-
-`statusline-command.sh` treats itself as inside Herdr when `HC_TERMINAL_SOCKET` and `HC_TERMINAL_ID` are set (set by
-herdr-core in every terminal it runs; observed, not in Herdr's guide) and `HSL_FULL` is not `1`. Then it writes the
-two files above and prints only the per-session part: model/effort, `agent:`/`wt:`, `ctx` + `◷` cache TTL,
-`t/s [session]`, git, cwd. The account-wide part (burn mode, next mode, work, speed, 5h, wk + forecast) moves to the
-bar. Outside Herdr, or with `HSL_FULL=1`, it prints everything as before and writes nothing new. The fallback block
-without `rate_limits` stays as is. One script, nothing differs at deploy time.
+4. **Palette hint** — as now.
 
 As built (deviations and additions):
 - Agent counts: "needs you" uses `t.done`, "done" the yellow hourglass (`t.working`, as in the sidebar; changed 2026-11-26), `◷` uses `t.blocked` — red stays for the cache, as in the sidebar
   (one constant, `AGENT_COLOR` in `mods/status-bar/status.js`). With nothing to count the block says `N idle` / `no agents`.
 - Profile filter: reads `shared("space.owned")` written by `space-tree` + a verbatim copy of `isForeign` from
   `mods/agent-list/foreign.js` (a test keeps the copy identical) instead of re-reading the profile file.
-- An account's `summary.json` is written by whichever of its sessions rendered last; a value marked `≥` (stale, from
-  that session's last response) can therefore replace a fresher one until another session renders.
-- Tests: `ade/herdr/tests/status-bar.test.mjs`; `harness-status-line/tests/statusline_herdr_test.py`.
-
-Not decided: Qwen / MiniMax provider load (`work× spd× day Σ` from the collector's `rt-<host>`) in block 4; remote agents.
+- Test: `ade/herdr/tests/status-bar.test.mjs`.
 
 ## Gotchas (this area)
 
@@ -183,7 +141,10 @@ As built (pure logic in `mods/tab-bar/session-names.js`, test `node tests/sessio
   archive button (`mods/workspace-chrome/archive.svg`, the removed settle button's icon; tooltip "Archive: close this finished tab and
   archive its session") that runs `tab.close {id}` and, 2 s later (the agent has exited by then), `sessions.py archive` for the tab's
   session ([sessions.md](sessions.md), the Sessions panel's Archive; a failure is a toast). Owner, 2026-11-27: it first settled the
-  tab, then only closed it; the point is a real archive. A tab whose session id is not known (no `session.ids` entry) is only closed. The mark is taken
+  tab, then only closed it; the point is a real archive. A tab whose session id is not known (no `session.ids` entry) is only closed.
+  Fix (2026-12-05): the last tab of a space makes Herdr ask before closing, and the archive used to run after 2 s whatever the answer.
+  It now waits, up to 2 minutes, until the tab is gone from `spaces()`, and only then waits the 2 s and archives. A cancelled close
+  archives nothing. The mark is taken
   off by the Sessions panel's "Mark not done", by `tab-bar.done`, or by itself when the agent works again.
 
 ## Settled tabs (accepted 2026-11-27, built 2026-11-27)

@@ -52,7 +52,7 @@ Why separately: the user steers their work — more active when burn is slow, ca
 - `work`: cyan `<0.75`; orange (warning; red is only for peak `burn` and the forecast) `>1.5` (and while burn is fast, `burn` >1.05, — `>1.25`); otherwise the terminal's normal color (like the limit percents).
 - There is **no** coefficient in the `wk` segment: only `[→N%]` (lasts until the reset) or the time to exhaustion (red if before the reset).
 - The speed `– [session]` when idle >5 min stays as is (the user's decision).
-- Inside Herdr (accepted 2026-11-26): the line keeps only the per-session part (model, agent/worktree, `ctx` + `◷`, `t/s [session]`, git, cwd); burn group, `work`, `spd×`, `5h`, `wk` + forecast go to Herdr's status bar through `summary.json`; `HSL_FULL=1` forces the full line. Format: `architecture.md` → "Herdr summary".
+- Inside Herdr the line is the same full line (decided 2026-12-05, replacing the 2026-11-26 split): Herdr's status bar shows no limits.
 
 ## 5. Implementation (where things are in the code)
 | What | Where |
