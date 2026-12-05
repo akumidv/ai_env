@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 // The mod file is a plain `.js` module without a package.json next to it: load a `.mjs` copy.
 const dir = mkdtempSync(join(tmpdir(), "agent-state-"));
 copyFileSync(join(dirname(fileURLToPath(import.meta.url)), "../mods/space-tree/agent-state.js"), join(dir, "agent-state.mjs"));
-const { CACHE_WARN_MS, CACHE_EXPIRED_MS, cacheLevel, trackSince, publishState, worstOf, quietAfterCompact, COMPACT_GRACE_MS, headerState, autoCompactCommand, AUTO_COMPACT_MS, trackAutoSent } = await import(join(dir, "agent-state.mjs"));
+const { CACHE_WARN_MS, CACHE_EXPIRED_MS, cacheLevel, trackSince, publishState, worstOf, quietAfterCompact, COMPACT_GRACE_MS, headerState, autoCompactCommand, AUTO_COMPACT_MS, trackAutoSent, compactMarkers } = await import(join(dir, "agent-state.mjs"));
 
 const MIN = 60000;
 const agent = (address, status) => ({ address, status });
@@ -86,6 +86,21 @@ assert.equal(worstOf([quiet.t1, quiet.t3]).status, "done", "an unseen reply lead
 assert.equal(quiet.t2.status, "done", "no marker, no change");
 assert.equal(quiet.t2.cache, "expired");
 
+// Marker listings are keyed by the agent's address: a bare terminal id here, machine-qualified there (each
+// machine's hook writes into its own folder, the ids of two machines are not one namespace).
+assert.deepEqual(compactMarkers("t1 100\nt2 200\n", null), { t1: 100000, t2: 200000 });
+assert.deepEqual(compactMarkers("t1 100\n", "hostshield"), { "hostshield/t1": 100000 });
+assert.deepEqual(compactMarkers("junk\nt3 -5\nt4 x\n", null), {}, "a line that is not an id and a number is skipped");
+assert.deepEqual(compactMarkers("", "ai"), {});
+assert.deepEqual(compactMarkers(undefined, null), {});
+// A remote agent's rest is covered by its own machine's marker: sleeping, not the hourglass that waits.
+const remote = publishState({ "hostshield/t1": { s: "idle", at: MARK + 2000 }, "hostshield/t2": { s: "idle", at: MARK + 2000 } },
+  [agent("hostshield/t1", "idle"), agent("hostshield/t2", "idle")], MARK + 90 * MIN, { "hostshield/t1": MARK });
+assert.deepEqual(remote["hostshield/t1"], { status: "sleeping", since: MARK + 2000, cache: null });
+assert.deepEqual(remote["hostshield/t2"], { status: "idle", since: MARK + 2000, cache: "expired" }, "an agent of another machine is left alone");
+// The local map is not disturbed by a remote one, and t1 here is not the t1 of hostshield.
+assert.deepEqual({ ...compactMarkers("t1 100\n", null), ...compactMarkers("t1 200\n", "hostshield") }, { t1: 100000, "hostshield/t1": 200000 });
+
 // Aggregation: asks > waits > working > idle, the chip rides along (expired before warn, older first).
 assert.equal(worstOf([]), null);
 const st = (status, since = 0, cache = null) => ({ status, since, cache });
@@ -109,7 +124,8 @@ assert.equal(marksBlock("tab-bar/main.js"), marksBlock("space-tree/main.js"), "t
 
 console.log("agent-state: ok");
 
-// Auto-compact 5 min before the cache expires: a local resting agent of a known harness, once per rest, not when covered.
+// Auto-compact 5 min before the cache expires: a resting agent of a known harness (here or on another machine),
+// once per rest, not when covered.
 {
   const a = (key, status = "idle", address = "t1") => ({ address, status, program: { key } });
   const at = 1000, late = at + AUTO_COMPACT_MS;
@@ -121,7 +137,12 @@ console.log("agent-state: ok");
   assert.equal(autoCompactCommand(a("pi"), at, late, undefined, undefined), null, "unknown harness");
   assert.equal(autoCompactCommand(a("claude", "working"), at, late, undefined, undefined), null);
   assert.equal(autoCompactCommand(a("claude", "blocked"), at, late, undefined, undefined), null);
-  assert.equal(autoCompactCommand(a("claude", "idle", "hostshield/t1"), at, late, undefined, undefined), null, "remote");
+  assert.equal(autoCompactCommand(a("qwen", "idle", "hostshield/t1"), at, late, undefined, undefined), "/compress", "an agent on another machine too");
+  assert.equal(autoCompactCommand(a("claude", "idle", "hostshield/t1"), at, late, late, undefined), null, "its machine's marker covers it");
+  // Which program a remote terminal runs is that machine's table, not ours: the report it sends with its state names it.
+  assert.equal(autoCompactCommand({ address: "hostshield/t1", status: "idle", program: null, app: "qwen-code" }, at, late, undefined, undefined), "/compress", "no program, only the report");
+  assert.equal(autoCompactCommand({ address: "t9", status: "idle", program: { key: "claude-dev" }, app: "claude-code" }, at, late, undefined, undefined), "/compact", "a Claude config variant, by its report");
+  assert.equal(autoCompactCommand({ address: "t9", status: "idle", program: null, app: null }, at, late, undefined, undefined), null, "neither key nor report");
   assert.equal(autoCompactCommand(a("claude"), at, late, undefined, { works: 0, last: null }), null, "already sent");
   assert.equal(autoCompactCommand(a("claude"), at, late, at, undefined), null, "a compact marker covers it");
   assert.equal(autoCompactCommand(a("claude"), at, at + CACHE_EXPIRED_MS, undefined, undefined), null, "cache already gone");

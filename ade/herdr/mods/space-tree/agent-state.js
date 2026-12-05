@@ -32,6 +32,18 @@ export function quietAfterCompact(status, at, marker) {
   return at <= marker + COMPACT_GRACE_MS;
 }
 
+// One machine's marker listing (`<terminal id> <epoch seconds>` per line, as the sidebar's `exec` prints its
+// folder) keyed by the agent address it covers: the bare id on this computer, `<machine>/<id>` on another —
+// the address `agents()` gives and `publishState` looks a marker up by. `machine` = null here.
+export function compactMarkers(stdout, machine) {
+  const out = {};
+  for (const line of String(stdout ?? "").split("\n")) {
+    const m = /^(\S+) (\d+)$/.exec(line.trim());
+    if (m) out[machine ? `${machine}/${m[1]}` : m[1]] = Number(m[2]) * 1000;
+  }
+  return out;
+}
+
 // `known` = shared("agent.since") {<address>: {s, at}}, `list` = agents(). Returns the next map and
 // whether it differs: a new status gets a new `at`, an unchanged one keeps its stamp. Terminals that
 // are gone and old are dropped, except while the list is empty (right after a start).
@@ -94,15 +106,26 @@ export function headerState(aggregate, folded) {
 
 // Auto-compact before the prompt cache runs out: a resting agent that has not worked for this long gets its harness's
 // compact command, so its context is small when the cache expires and the next turn is cheap. The marker the compact
-// leaves (PostCompact hook) then shows it as sleeping, not as an expired cache.
+// leaves (PostCompact hook, in that machine's own folder) then shows it as sleeping, not as an expired cache.
 export const AUTO_COMPACT_MS = CACHE_EXPIRED_MS - 5 * 60 * 1000;
-const COMPACT_COMMAND = { claude: "/compact", codex: "/compact", qwen: "/compress" };
+// Keyed both by the program table's key and by what the agent reports about itself (`app`, "qwen-code"). The key is not
+// always one of the three below — a variant home of Claude is not in the table, and on another machine an agent often
+// runs in a terminal whose argv is only a shell (seen 2026-12-05, `hostshield/t1`: argv ["/bin/bash"], foreground
+// `node /usr/bin/qwen`) — while its report names the harness whatever the terminal was started as.
+const COMPACT_COMMAND = {
+  claude: "/compact", "claude-code": "/compact",
+  codex: "/compact",
+  qwen: "/compress", "qwen-code": "/compress",
+};
 
-// The command to send an agent now, or null: only a local, resting (idle or done) agent of a known harness, once until the
-// owner prompts again (`sent` = an entry from `trackAutoSent`), and not one a compact marker already covers. `a` = {address, status, program}.
+// The command to send an agent now, or null: only a resting (idle or done) agent of a known harness, once until the
+// owner prompts again (`sent` = an entry from `trackAutoSent`), and not one a compact marker already covers. Agents of
+// another machine are sent too (owner, 2026-12-05): `hc send` takes `machine/t7`, and since the markers are read per
+// machine its compact is shown quiet like a local one — before, an auto-compact there could only grow an expired chip.
+// `a` = {address, status, program, app}.
 export function autoCompactCommand(a, since, now, marker, sent) {
-  const command = COMPACT_COMMAND[a.program?.key];
-  if (!command || a.address.includes("/")) return null;
+  const command = COMPACT_COMMAND[a.program?.key] ?? COMPACT_COMMAND[a.app];
+  if (!command) return null;
   if (a.status !== "idle" && a.status !== "done") return null;
   if (now - since < AUTO_COMPACT_MS || now - since >= CACHE_EXPIRED_MS) return null;
   if (sent || quietAfterCompact(a.status, since, marker)) return null;

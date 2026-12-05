@@ -140,7 +140,8 @@ The child gets `HERDR_APP_HOME=<home>` and `HERDR_PROFILE=<profile>`. Tests use 
 
 An agent (Claude Code, Codex, Qwen Code) that has been resting for 55 minutes, 5 before the assumed one-hour prompt cache runs out, gets `/compact`
 (`/compress` for Qwen) from `space-tree` (`hc send`), once until you prompt the agent again, so the next turn rereads a short summary instead of the whole session; the marker
-then shows it asleep. Only local, idle or done agents of the spaces the window owns; a working or blocked agent is never touched.
+then shows it asleep. Only idle or done agents of the spaces the window owns, here or on a machine it is connected to (`hc send machine/t7`; a send that does not arrive is tried again
+after a minute, not on every tick); a working or blocked agent is never touched.
 
 ## Compact marker (quiet agents after a manual `/compact`, `/clear` or a new session)
 
@@ -160,7 +161,9 @@ so its reply is news). All hooks of this component live in
     "[ -z \"${HC_TERMINAL_ID-}\" ] || { d=\"$HOME/.config/herdr-app/ai_env/compacted\"; mkdir -p \"$d\" && date +%s > \"$d/$HC_TERMINAL_ID\"; }"}]}]}}
 ```
 
-It writes the time to `~/.config/herdr-app/ai_env/compacted/<terminal id>` (runtime data, never in the repo); `space-tree` reads the folder. Running sessions pick the hook up after a restart.
+It writes the time to `~/.config/herdr-app/ai_env/compacted/<terminal id>` (runtime data, never in the repo) **on the machine the agent runs on**; `space-tree` reads that folder
+on this computer and on every machine whose layout is ready (`exec` with `on`, every 30 s) and keys the markers by the agent's address (`t7` here, `hostshield/t7` there), so an agent
+on another machine goes quiet after its own `/compact` too. Running sessions pick the hook up after a restart.
 
 ## Resume after a restart
 

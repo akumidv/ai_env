@@ -112,6 +112,16 @@ number of rows changed; now only a drag on the divider under each list moves the
 - Not verified with a real drag or chevron click yet (`herdr-app check` rendered the three views, both collapsed sides and a
   drag from a collapsed side, not the pointer events).
 
+## Folding a Changes row (built 2026-12-05)
+
+The head of `Merge changes` / `Staged changes` / `Changes` folds its list by its **chevron and its name** only (the group
+`fold-<section>` inside the row); a folder row does it by its **chevron, folder icon and name** (`dfold-<folder>`, the group
+inside a holder that keeps the row's room so the name still truncates). The count, the empty space and the action buttons
+take no fold: the row is 24 px and a button 22 px, so a click landing on the row rather than on the button (a miss beside
+`+`, Stage all / Stage folder) folded the list. A file row is still picked by a click anywhere on it — a near miss there
+selects a file, which is the row's own action, not a hidden list.
+Code: `mods/git-panel/main.js` `section`, `dirRow`.
+
 ## Git actions row in Changes (built 2026-11-27)
 
 Backlog C2 (owner 2026-11-27). The header's text buttons Push/Publish and Fetch became one compact row of icon buttons at the

@@ -1243,9 +1243,12 @@ export default class GitPanel extends View {
   section(id, title, files, t, actions) {
     if (!files.length) return [];
     const closed = this.collapsed[id];
-    const head = h_flex().id(`sec-${id}`).h(24).flex_none().px(4).gap(4).items_center().cursor_pointer().text_size(11).font_semibold().text_color(t.muted)
-      .on_click((_e, cx) => { this.collapsed[id] = !closed; cx.notify(); })
-      .child(div().w(12).child(closed ? "›" : "⌄")).child(div().child(title.toUpperCase()))
+    // Only the chevron and the name fold (owner, 2026-12-05): the rest of the row is the actions' place and a click
+    // beside them — the row is 24 px, a button 22 px — must not hide the list. No propagation to stop any more.
+    const head = h_flex().id(`sec-${id}`).h(24).flex_none().px(4).gap(4).items_center().text_size(11).font_semibold().text_color(t.muted)
+      .child(h_flex().id(`fold-${id}`).h_full().gap(4).items_center().cursor_pointer().hover(s => s.text_color(t.foreground))
+        .on_click((_e, cx) => { this.collapsed[id] = !closed; cx.notify(); })
+        .child(div().w(12).child(closed ? "›" : "⌄")).child(div().child(title.toUpperCase())))
       .child(div().px(5).rounded(8).bg(t.raised).text_size(10).child(String(files.length))).child(div().flex_1()).children(actions ?? []);
     if (closed) return [head];
     const rows = this.prefs.tree ? this.treeRows(id, files, t) : files.map(f => this.fileRow(id, f, t));
@@ -1286,11 +1289,16 @@ export default class GitPanel extends View {
   }
 
   dirRow(group, id, label, path, n, depth, closed, t) {
-    return h_flex().id(`dir-${id}`).h(24).flex_none().pl(6 + depth * 14).pr(8).gap(5).items_center().rounded(5).cursor_pointer().hover(s => s.bg(t.hover))
-      .on_click((_e, cx) => { this.collapsed[id] = !closed; cx.notify(); })
-      .child(svg(`mods/files/chevron-${closed ? "right" : "down"}.svg`).size(12).flex_none().text_color(t.dim))
-      .child(svg("mods/files/folder.svg").size(14).flex_none().text_color(t.muted))
-      .child(div().flex_1().min_w(0).truncate().text_color(t.muted).child(label))
+    // Folded by its icons and name only, as a section head (owner, 2026-12-05): the row's other half is the count and
+    // the stage buttons, and a click that misses them by a pixel must not hide the folder. The holder keeps the row's
+    // room, the group inside it takes only what its own text needs.
+    return h_flex().id(`dir-${id}`).h(24).flex_none().pl(6 + depth * 14).pr(8).gap(5).items_center()
+      .child(h_flex().flex_1().min_w(0).child(h_flex().id(`dfold-${id}`).max_w_full().gap(5).items_center().cursor_pointer()
+        .hover(s => s.text_color(t.foreground))
+        .on_click((_e, cx) => { this.collapsed[id] = !closed; cx.notify(); })
+        .child(svg(`mods/files/chevron-${closed ? "right" : "down"}.svg`).size(12).flex_none().text_color(t.dim))
+        .child(svg("mods/files/folder.svg").size(14).flex_none().text_color(t.muted))
+        .child(div().min_w(0).truncate().text_color(t.muted).child(label))))
       .child(div().flex_none().text_size(10).text_color(t.dim).child(String(n)))
       .when(group === "unstaged" || group === "conflict", e => e.child(this.button(`ds-${id}`, "+", t, cx => this.act([["add", "--", path]], cx), { tip: "Stage folder" })))
       .when(group === "staged", e => e.child(this.button(`du-${id}`, "−", t, cx => this.act([this.repo?.oid ? ["restore", "--staged", "--", path] : ["rm", "-r", "--cached", "-q", "--", path]], cx), { tip: "Unstage folder" })))

@@ -9,7 +9,7 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle, InputState, Input } from "gpui-base";
 import { spaces, machines, panes, agents, run, openOverlay, exec, hc, theme, shared, setShared, watchFolder, window, layout, checking, nextCommand, home, appHome, readTextFile, writeTextFile, setWindowTitle, pickFolder } from "herdr";
-import { trackSince, publishState, worstOf, headerState, autoCompactCommand, trackAutoSent } from "./agent-state.js";
+import { trackSince, publishState, worstOf, headerState, autoCompactCommand, trackAutoSent, compactMarkers } from "./agent-state.js";
 import { parseProfiles, validProfilesText, visibleSpaces, claimable, withClaims, pickByIndex, pickNext } from "./profile.js";
 import { tintChrome } from "./tint.js";
 
@@ -64,12 +64,16 @@ const STATE = "agent.state";
 const LOCAL = "local";
 // A PostCompact hook (manual /compact only) and a SessionStart hook write `<dir>/<terminal id>` = epoch seconds; an agent
 // that rests after it has no cache chip until it works again, and sleeps once seen (agent-state.js, docs/left-panel.md).
-// Read every COMPACT_POLL.
+// Read every COMPACT_POLL, on every machine whose layout is settled: the hook runs where the agent runs, so a remote
+// agent's marker sits in that machine's own folder, not here.
 // ROOT is home()-relative: the main home is always herdr-app, a profile window's own appHome() is another folder.
 const ROOT = "/.config/herdr-app/ai_env";
 const COMPACTED_DIR = ROOT + "/compacted";
 const COMPACT_POLL = 30000;
-const COMPACT_SCRIPT = 'cd "$1" 2>/dev/null || exit 0; for f in *; do [ -f "$f" ] && printf "%s %s\\n" "$f" "$(cat "$f")"; done; exit 0';
+// A send that did not arrive is tried again no sooner than this (the 5-minute window of auto-compact fits a few tries).
+const AUTO_COMPACT_RETRY = 60000;
+// Without $1 the folder is the target machine's own home ($HOME is expanded there, not here).
+const COMPACT_SCRIPT = 'cd "${1:-$HOME' + COMPACTED_DIR + '}" 2>/dev/null || exit 0; for f in *; do [ -f "$f" ] && printf "%s %s\\n" "$f" "$(cat "$f")"; done; exit 0';
 // `space-tree.import-groups` reads this file (written by ade/herdr/herdr_transfer.py import), applies it and deletes it:
 // { groups: [{ machine: name | null, name, folded, spaces: [spaceId…] }], colors: { spaceId: colour } }.
 const IMPORT_GROUPS = ROOT + "/import-groups.json";
@@ -259,7 +263,8 @@ export default class Spaces extends View {
     this.syncAgents();
     cx.timer.every(30000, (cx) => cx.notify());
     // Only reads here, so a check may run them; the poll and the claim write nothing while checking.
-    this.compacted = {}; // {<terminal id>: marker ms}, read by pollCompacted, used by syncAgents
+    this.compacted = {}; // {<agent address>: marker ms}, merged from compactedBy by pollCompacted, used by syncAgents
+    this.compactedBy = {}; // <machine key> -> its own {<address>: ms}, so one machine's failed read keeps its last answer
     this.pollCompacted();
     cx.timer.every(COMPACT_POLL, () => this.pollCompacted());
     this.loadProfile(cx);
@@ -401,22 +406,29 @@ export default class Spaces extends View {
     }
   }
 
-  // Reads the compact markers (one `exec`, never from render). A failed read keeps the last answer; the next
-  // syncAgents (250 ms) publishes the change.
+  // Reads the compact markers of this computer and of every machine whose layout is settled (one `exec` per
+  // machine, never from render). A failed read keeps that machine's last answer; the next syncAgents (250 ms)
+  // publishes the change. A machine whose read is still running is not asked again.
   pollCompacted() {
-    if (checking() || this.polledCompact) return;
-    this.polledCompact = true;
-    exec("sh", ["-c", COMPACT_SCRIPT, "sh", home() + COMPACTED_DIR], { timeout: 5000 })
-      .then((r) => {
-        const next = {};
-        for (const line of String(r?.stdout ?? "").split("\n")) {
-          const m = /^(\S+) (\d+)$/.exec(line.trim());
-          if (m) next[m[1]] = Number(m[2]) * 1000;
-        }
-        this.compacted = next;
-      })
-      .catch(() => {})
-      .finally(() => { this.polledCompact = false; });
+    if (checking()) return;
+    this.compactPolls ??= new Set();
+    const keys = [LOCAL, ...machines().filter((m) => m.name && m.layout === "ready").map((m) => m.name)];
+    for (const key of keys) {
+      if (this.compactPolls.has(key)) continue;
+      this.compactPolls.add(key);
+      const machine = key === LOCAL ? null : key;
+      // A remote read passes no folder: the script defaults to the $HOME of the machine it runs on (the hook's own path).
+      const args = machine ? ["-c", COMPACT_SCRIPT, "sh"] : ["-c", COMPACT_SCRIPT, "sh", home() + COMPACTED_DIR];
+      exec("sh", args, { timeout: 5000, ...(machine ? { on: machine } : {}) })
+        .then((r) => {
+          this.compactedBy[key] = compactMarkers(r?.stdout, machine);
+          const merged = {};
+          for (const map of Object.values(this.compactedBy)) Object.assign(merged, map);
+          this.compacted = merged;
+        })
+        .catch(() => {})
+        .finally(() => { this.compactPolls.delete(key); });
+    }
   }
 
   // The only writer of shared `agent.since` and `agent.state`. Writes only what changed (both are saved
@@ -432,11 +444,14 @@ export default class Spaces extends View {
   }
 
   // 5 min before the prompt cache expires, a resting agent gets /compact (/compress for Qwen), at most once until the owner prompts the agent again (the compact's own working stretch does not count). Only the
-  // agents of the spaces this window owns (every profile window runs this mod), never from a check run.
+  // agents of the spaces this window owns (every profile window runs this mod), never from a check run. An agent on
+  // another machine is sent too (`hc send` takes `machine/t7`, and its marker is read there); a send that does not
+  // arrive is retried after AUTO_COMPACT_RETRY, not every tick — `hc` costs a process and a remote machine can be away.
   autoCompact(list, since, now) {
     if (checking() || !this.loaded) return;
     const owned = shared("space.owned");
     this.autoSent ??= {};
+    this.autoFailed ??= {};
     for (const a of list) {
       if (owned && !owned.includes(a.space)) continue;
       const at = since[a.address]?.at;
@@ -444,9 +459,14 @@ export default class Spaces extends View {
       const tracked = trackAutoSent(this.autoSent[a.address], a.status, at);
       if (tracked) this.autoSent[a.address] = tracked; else delete this.autoSent[a.address];
       const command = autoCompactCommand(a, at, now, this.compacted[a.address], this.autoSent[a.address]);
-      if (!command) continue;
+      if (!command || now - (this.autoFailed[a.address] ?? 0) < AUTO_COMPACT_RETRY) continue;
       this.autoSent[a.address] = { works: 0, last: null };
-      hc(["send", a.address, command]).catch(() => {});
+      const retry = () => {
+        const entry = this.autoSent[a.address];
+        if (entry && entry.works === 0 && entry.last === null) delete this.autoSent[a.address]; // still our own send: let it go again
+        this.autoFailed[a.address] = now;
+      };
+      hc(["send", a.address, command]).then((r) => { if (r?.code) retry(); }, retry);
     }
   }
 

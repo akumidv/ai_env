@@ -145,7 +145,22 @@ deliberately does not use `t.blocked`; red is kept for the cache chip.
   that has been resting since at most 60 s after the marker (or before it). **The marker only silences the cache chip and never hides an unseen reply:** a covered `done` (finished while the owner
   was not looking) stays `done` (hourglass) with no cache chip, even past 40 min; a covered `idle` (already seen) is published as `sleeping` (a light blue empty ring (`t.accent`), no chip; it was `idle` before 2026-11-26).
   `resume` is left out on purpose: a resumed context is large and its cache is cold, so the chip is real news there. Any later work changes the stamp and ends the quiet. A question
-  (`blocked`) and `working` are never touched. Remote machines' agents (`machine/…` addresses) are not covered. The hook commands are in [`claude-hooks.json`](../claude-hooks.json) (README "Compact marker"; test `tests/claude_hooks_test.py`). Qwen Code's `/compress` leaves the same marker through its own `PostCompact` hook ([`qwen-hooks.json`](../qwen-hooks.json), added 2026-12-01). **Auto-compact (built 2026-12-01):** at 55 min of rest, `space-tree` sends `/compact` (`/compress` for Qwen) once until the owner prompts again (`autoCompactCommand`, `trackAutoSent`, `agent-state.js`; README "Auto-compact").
+  (`blocked`) and `working` are never touched. The hook commands are in [`claude-hooks.json`](../claude-hooks.json) (README "Compact marker"; test `tests/claude_hooks_test.py`). Qwen Code's `/compress` leaves the same marker through its own `PostCompact` hook ([`qwen-hooks.json`](../qwen-hooks.json), added 2026-12-01). **Auto-compact (built 2026-12-01; agents on other machines included 2026-12-05):** at 55 min of rest, `space-tree` sends `/compact` (`/compress` for Qwen) once until the owner prompts again (`autoCompactCommand`, `trackAutoSent`, `agent-state.js`; README "Auto-compact").
+- **An agent on another machine is quiet after its own `/compact` or `/clear` (built 2026-12-05).** The hook runs where the agent runs, so a remote agent's marker sits in
+  **that machine's** `~/.config/herdr-app/ai_env/compacted`, and reading this computer alone left `/compress` on a remote space unmarked: the agent kept the hourglass that waits and
+  grew the red chip after 40 min (owner, 2026-12-05, seen on a remote Qwen space). `pollCompacted` now asks every machine whose layout is `ready` (`exec` with `on`, the folder being that
+  machine's own `$HOME`, since the path is the hook's literal one and profiles change `HERDR_APP_HOME`, not `HOME`), one read per machine per round, a machine whose read is in flight is not
+  asked again, and a failed read keeps that machine's last answer. Markers are keyed by the agent's `address` — a bare id here, `<machine>/<id>` there (`compactMarkers`, `agent-state.js`; the two
+  machines' id spaces are separate, so the key carries the machine) — and merged into one map for `publishState`, which is unchanged.
+  **Auto-compact follows the agents onto other machines (built 2026-12-05, the owner's decision).** It used to skip `machine/…` addresses
+  (`autoCompactCommand`), which was written while a remote marker could not be seen: the compact would have left the agent with an expired chip anyway. With the markers read
+  per machine that reason is gone, so a resting remote agent of a known harness gets its `/compact` (`/compress`) as a local one does — `hc send` takes `machine/t7`, and the
+  machine's own hook leaves the marker the sidebar now reads, so the send ends in a sleeping ring, not in a red chip. Which harness it is comes from `COMPACT_COMMAND`, keyed by both the program table's key and the agent's own report
+  (`AgentInfo.app`, "qwen-code") — the key is not always one of the three: a variant home of Claude is not in the table, and an agent on another machine often runs in a terminal whose
+  argv is only a shell (seen 2026-12-05, `hostshield/t1`: `argv` `["/bin/bash"]`, foreground `node /usr/bin/qwen`), while its report names the harness whatever it was started as.
+  A send that does not arrive (the machine went away,
+  `hc` answers a non-zero code or rejects) forgets its `autoSent` entry and is tried again no sooner than `AUTO_COMPACT_RETRY` (60 s), so the 5-minute window cannot turn into
+  one `hc` process per tick; an agent whose space another window owns is never sent (the `space.owned` filter is unchanged).
 
 ### Data flow
 
