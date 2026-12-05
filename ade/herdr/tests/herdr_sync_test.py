@@ -4,6 +4,7 @@ merged into settings.json, the key bindings merged into keys.json and the .env b
 Every run uses a temp HOME, app home, state dir and Claude config dirs; the real ones are never touched."""
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -52,17 +53,21 @@ class SyncCase(unittest.TestCase):
         self.state = self.root / "state"
         for d in (self.home, self.app, self.repo / "mods", self.repo / "layouts", self.state):
             d.mkdir(parents=True)
-        self.claude = [self.home / ".claude", self.home / ".claude-personal"]
+        self.claude = [self.home / ".claude", self.home / ".claude-second"]
         for d in self.claude:
             d.mkdir()
             (d / "settings.json").write_text(json.dumps({"hooks": {"SessionStart": [{"hooks": [FOREIGN]}, {"hooks": [OLD]}]}}))
         (self.repo / "claude-hooks.json").write_text(json.dumps({"hooks": {"SessionStart": [{"hooks": [NEW]}]}}))
         (self.repo / "programs.json").write_text(json.dumps({"programs": {"qwen": {"name": "Qwen Code", "run": ["qwen"]}}}))
-        (self.state / "programs.local.json").write_text(json.dumps({"programs": {"claude-personal": {"name": "Claude (personal)"}}}))
+        (self.state / "programs.local.json").write_text(json.dumps({"programs": {"second-account": {"name": "Second account"}}}))
 
     def sync(self, command, *extra):
+        return self.sync_env({}, command, *extra)
+
+    def sync_env(self, extra_env, command, *extra):
         env = {**os.environ, "HOME": str(self.home), "HERDR_APP_HOME": str(self.app), "HERDR_PROFILE_STATE_DIR": str(self.state),
-               "HERDR_CLAUDE_DIRS": ":".join(map(str, self.claude)), "HERDR_QWEN_DIRS": "", "PATH": os.defpath, "PYTHONDONTWRITEBYTECODE": "1"}
+               "HERDR_CLAUDE_DIRS": ":".join(map(str, self.claude)), "HERDR_QWEN_DIRS": "", "PATH": os.defpath,
+               "PYTHONDONTWRITEBYTECODE": "1", **extra_env}
         return subprocess.run([sys.executable, str(HERE / "herdr_sync.py"), command, "--repo", str(self.repo), *extra],
                               env=env, capture_output=True, text=True)
 
@@ -71,7 +76,7 @@ class SyncCase(unittest.TestCase):
         res = self.sync("deploy")
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         programs = json.loads((self.app / "programs.json").read_text())
-        self.assertEqual(set(programs["programs"]), {"qwen", "claude-personal"})
+        self.assertEqual(set(programs["programs"]), {"qwen", "second-account"})
         for d in self.claude:
             hooks = json.loads((d / "settings.json").read_text())["hooks"]["SessionStart"]
             self.assertEqual(hooks, [{"hooks": [FOREIGN]}, {"hooks": [NEW]}])
@@ -364,12 +369,69 @@ class AgentOnlyTest(SyncCase):
         self.assertEqual((self.repo / "bashrc.sh").read_text(), "# >>> project .env x >>>\nedited\n# <<< project .env <<<\n")
         self.assertEqual((self.repo / "mods" / "m" / "main.js").read_text(), "x\n")
 
-    def sync_env(self, extra_env, command, *extra):
-        env = {**os.environ, "HOME": str(self.home), "HERDR_APP_HOME": str(self.app), "HERDR_PROFILE_STATE_DIR": str(self.state),
-               "HERDR_CLAUDE_DIRS": ":".join(map(str, self.claude)), "HERDR_QWEN_DIRS": "", "PATH": os.defpath,
-               "PYTHONDONTWRITEBYTECODE": "1", **extra_env}
-        return subprocess.run([sys.executable, str(HERE / "herdr_sync.py"), command, "--repo", str(self.repo), *extra],
-                              env=env, capture_output=True, text=True)
+
+class CodexHooksTest(SyncCase):
+    """codex-hooks.json into each Codex home's own hooks.json (Codex keeps its hooks in a file of its own, unlike Claude
+    and Qwen, whose hooks sit inside settings.json). Another tool's hooks stay where they are; a home without the file —
+    a second account nobody has hooked — gets it written."""
+
+    FOREIGN_FILE = {"hooks": {"SessionStart": [{"hooks": [FOREIGN]}], "PreToolUse": [{"hooks": [FOREIGN]}]}}
+
+    def setUp(self):
+        super().setUp()
+        self.codex = [self.home / ".codex", self.home / ".codex-personal"]
+        for d in self.codex:
+            d.mkdir()
+        (self.codex[0] / "hooks.json").write_text(json.dumps(self.FOREIGN_FILE))
+        (self.repo / "codex-hooks.json").write_text(json.dumps(
+            {"hooks": {"SessionStart": [{"matcher": "startup|clear", "hooks": [NEW]}], "PostCompact": [{"hooks": [NEW]}]}}))
+
+    def test_deploy_merges_where_the_file_exists_and_creates_it_where_it_does_not(self):
+        res = self.sync("deploy")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        merged = json.loads((self.codex[0] / "hooks.json").read_text())
+        self.assertEqual(merged["hooks"]["SessionStart"], [{"hooks": [FOREIGN]}, {"matcher": "startup|clear", "hooks": [NEW]}],
+                         "the other tool's group keeps its place, ours is appended, so its hook indexes do not move")
+        self.assertEqual(merged["hooks"]["PreToolUse"], [{"hooks": [FOREIGN]}])
+        self.assertEqual(json.loads((self.codex[1] / "hooks.json").read_text())["hooks"]["PostCompact"], [{"hooks": [NEW]}])
+        self.assertEqual(self.sync("status").returncode, 0, self.sync("status").stdout)
+        self.assertTrue(any((self.state / "backups").rglob("hooks.json")), "hooks.json backed up before the change")
+
+    def test_deploy_changes_nothing_the_second_time(self):
+        self.sync("deploy")
+        before = [(d / "hooks.json").read_text() for d in self.codex]
+        self.assertEqual(self.sync("deploy").returncode, 0)
+        self.assertEqual([(d / "hooks.json").read_text() for d in self.codex], before)
+
+    def test_extract_keeps_the_other_tool_out_of_the_fragment(self):
+        self.sync("deploy")
+        live = json.loads((self.codex[0] / "hooks.json").read_text())
+        live["hooks"]["SessionStart"][0]["hooks"].append({"type": "command", "command": "echo newer foreign"})
+        (self.codex[0] / "hooks.json").write_text(json.dumps(live))
+        self.sync("extract")
+        fragment = json.loads((self.repo / "codex-hooks.json").read_text())
+        self.assertEqual([h for g in fragment["hooks"]["SessionStart"] for h in g["hooks"]], [NEW])
+        self.assertNotIn("newer foreign", json.dumps(fragment))
+
+    def test_a_machine_without_codex_gets_nothing(self):
+        for d in self.codex:
+            shutil.rmtree(d)
+        self.assertEqual(self.sync("deploy").returncode, 0)
+        self.assertFalse(any(d.exists() for d in self.codex), "no Codex home is created by this component")
+        self.assertNotIn("codex-hooks.json", self.sync("status").stdout)
+
+    def test_the_environment_list_overrides_the_homes(self):
+        other = self.home / "codex-from-env"      # not named `.codex*`: only the override can bring it in
+        other.mkdir()
+        self.assertEqual(self.sync_env({"HERDR_CODEX_DIRS": str(other)}, "deploy").returncode, 0)
+        self.assertTrue((other / "hooks.json").is_file())
+        self.assertEqual(json.loads((self.codex[0] / "hooks.json").read_text()), self.FOREIGN_FILE)
+
+    def test_codex_hooks_are_agent_side(self):
+        """A server with no Herdr app still marks its Codex compacts (install.sh server, docs/remote.md)."""
+        out = self.sync("status", "--agent-only").stdout
+        self.assertIn("codex-hooks.json", out)
+        self.assertNotIn("mods/", out)
 
 
 if __name__ == "__main__":

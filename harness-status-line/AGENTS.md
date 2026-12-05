@@ -39,7 +39,7 @@ Analyzer: no flag — the daily analysis of every Claude account in turn, `--acc
 | `claude/settings.fragment.json` | `statusLine` (`refreshInterval` 60) |
 | `claude/claude-personal/settings.fragment.json` | the same for `~/.claude-personal` (`CLAUDE_CONFIG_DIR` profile); the script is shared with `claude/` (`files_from`) |
 | `qwen/`, `mcode/` | status line scripts + config fragments (`ui.statusLine`; `tui.statusLine` + `tui.customStatusLine`) |
-| `codex/codex-personal/` | Codex built-in status line items (main `codex` — empty for now) |
+| `codex/`, `codex/codex-personal/` | Codex built-in status line items (`[tui] status_line`, `status_line_use_colors`); codex draws the line itself — no script, so none of the analyzer segments (burn, modes, cache) live here |
 
 ## Documentation map
 - `docs/requirements.md` — goal, terms, calculation model, display, where things are in the code, decided/cancelled.

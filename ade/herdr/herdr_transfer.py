@@ -181,6 +181,17 @@ def merged_keys(current: dict, incoming: dict) -> dict:
     return merged
 
 
+def merged_local_programs(current: dict, incoming: dict) -> dict:
+    """This machine's programs.local.json with the bundle's entries on top: a key the bundle carries comes from the
+    bundle (its command and home are the ones it was written for), every entry this machine has of its own stays."""
+    out = dict(current or {})
+    out["programs"] = {**(current or {}).get("programs", {}), **(incoming or {}).get("programs", {})}
+    for key in ("shells", "interpreters"):
+        if (incoming or {}).get(key):
+            out[key] = list(dict.fromkeys([*(current or {}).get(key, []), *incoming[key]]))
+    return out
+
+
 def layout_clicks(state: dict) -> dict:
     """{node id: {size, active}} of a layouts/.state file, without the nodes panel-shell rewrites."""
     nodes = {}
@@ -290,6 +301,10 @@ def export_bundle(config: Config, herdr: Herdr, target: Path, with_workspace: bo
         members.append(("env/keys.json", json_text(read_json(keys_file)).encode()))
     if state_file.is_file():
         members.append(("env/layout-state.json", json_text(layout_clicks(read_json(state_file))).encode()))
+    local_file = herdr_sync.state_root(config.home) / herdr_sync.LOCAL_PROGRAMS
+    personal = sorted(read_json(local_file).get("programs", {})) if local_file.is_file() else []
+    if personal:
+        members.append((f"env/{herdr_sync.LOCAL_PROGRAMS}", json_text(read_json(local_file)).encode()))
     if with_workspace:
         members.append(("workspace.json", json_text(snapshot_workspace(herdr, config)).encode()))
     try:
@@ -297,7 +312,7 @@ def export_bundle(config: Config, herdr: Herdr, target: Path, with_workspace: bo
     except HerdrError:
         version = "unknown"
     manifest = {"version": BUNDLE_VERSION, "created": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "herdr_version": version,
-                "parts": ["env"] + (["workspace"] if with_workspace else [])}
+                "parts": ["env"] + (["workspace"] if with_workspace else []), "personal_entries": personal}
     write_bundle(target, [("manifest.json", json_text(manifest).encode())] + members)
     return manifest
 
@@ -430,11 +445,25 @@ class Importer:
     # -- env: mods, layout, settings, keys, the layout's clicks
 
     def env(self, env_dir: Path) -> None:
+        self.local_programs(env_dir)
         self.say("\nenv: mods and layouts (herdr_sync.py)")
         self.deploy(env_dir)
         for name, merge in (("settings.json", merged_settings), ("keys.json", merged_keys)):
             self.merge_file(env_dir / name, merge)
         self.clicks(env_dir)
+
+    def local_programs(self, env_dir: Path) -> None:
+        """The bundle's personal entries into this machine's programs.local.json — before `deploy`, which merges that
+        file over the repo's table. The state folder is the one `herdr_sync.state_root` names (env `HERDR_PROFILE_STATE_DIR`
+        moves it, and the deploy child reads it through the same variable), not merely Config.state_dir."""
+        source = env_dir / herdr_sync.LOCAL_PROGRAMS
+        if not source.is_file():
+            return
+        target = herdr_sync.state_root(self.config.home) / herdr_sync.LOCAL_PROGRAMS
+        target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)  # a machine that never had the layer
+        self.say(f"\n{herdr_sync.LOCAL_PROGRAMS}: personal entries")
+        # an account's name, command and home: 0600, whatever this machine's umask or the old file said
+        self.merge_file(source, merged_local_programs, target=target, mode=0o600)
 
     def deploy(self, env_dir: Path) -> None:
         argv = [sys.executable, herdr_sync.__file__, "--repo", str(env_dir), "deploy"] + ([] if self.apply else ["--dry-run"])
@@ -443,10 +472,11 @@ class Importer:
         if done.returncode != 0:
             self.failures.append(f"herdr_sync deploy: {(done.stderr or done.stdout).strip()}")
 
-    def merge_file(self, source: Path, merge: Callable[[dict, dict], dict]) -> None:
+    def merge_file(self, source: Path, merge: Callable[[dict, dict], dict], target: Optional[Path] = None,
+                   mode: Optional[int] = None) -> None:
         if not source.is_file():
             return
-        target = self.config.app_home / source.name
+        target = target or self.config.app_home / source.name
         current = read_json(target) if target.is_file() else {}
         merged = merge(current, read_json(source))
         changed = sorted(k for k in merged if merged[k] != current.get(k))
@@ -457,13 +487,17 @@ class Importer:
         if not self.apply:
             return
         if target.is_file():
-            backup = self.config.backups / self.config.stamp / target.relative_to(self.config.app_home)
+            rel = target.relative_to(self.config.app_home) if target.is_relative_to(self.config.app_home) else Path(target.name)
+            backup = self.config.backups / self.config.stamp / rel
             backup.parent.mkdir(parents=True, exist_ok=True)
             backup.write_bytes(target.read_bytes())
             self.say(f"  {source.name}: backup in {backup}")
         staged = target.with_name(target.name + ".transfer-tmp")
         staged.write_text(json_text(merged))
-        if target.is_file():
+        # `mode` is the file's own rule (private data), which outranks whatever mode the machine happened to have
+        if mode is not None:
+            staged.chmod(mode)
+        elif target.is_file():
             staged.chmod(target.stat().st_mode & 0o777)
         os.replace(staged, target)
 
@@ -660,7 +694,10 @@ def main(argv: Optional[Sequence[str]] = None, config: Optional[Config] = None, 
         if args.command == "export":
             target = args.file or default_target(config)
             manifest = export_bundle(config, herdr, target, not args.no_workspace, args.allow_drift)
-            print(f"exported {', '.join(manifest['parts'])} to {target} (private: 0600; it holds project names and paths, keep it out of the repo)")
+            count = len(manifest.get("personal_entries") or [])
+            extra = f", with {count} personal program {'entry' if count == 1 else 'entries'}" if count else ""
+            print(f"exported {', '.join(manifest['parts'])}{extra} to {target} "
+                  f"(private: 0600; it holds project names and paths and, when present, your own accounts — keep it out of the repo)")
             return 0
         return Importer(config, herdr, args.apply, args.agents).run(args.file, args.only)
     except (TransferError, HerdrError) as err:

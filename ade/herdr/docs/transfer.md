@@ -25,12 +25,15 @@ python3 herdr_transfer.py export [FILE] [--no-workspace] [--allow-drift]
 python3 herdr_transfer.py import FILE [--apply] [--only env|workspace] [--agents report|launch]
 ```
 
-- **export** reads the repo (mods, layout), the app home (settings, keys, `layouts/.state/my-main.json` → sizes and the stack child only) and the open window
+- **export** reads the repo (mods, layout), the app home (settings, keys, `layouts/.state/my-main.json` → sizes and the stack child only),
+  the component's state folder (`programs.local.json`, when it exists — the personal program entries) and the open window
   (`herdr-app ls` / `panes()` data for the workspace, `shared.json` read-only for `space.groups` and `space.colors`).
   It refuses when `herdr_sync.py status` is not in sync, unless `--allow-drift`. Default file:
-  `~/.config/herdr-app/ai_env/exports/herdr-<date>.tar.gz` (folder 0700, file 0600). It holds project names and paths, so it **never goes into the repo**.
+  `~/.config/herdr-app/ai_env/exports/herdr-<date>.tar.gz` (folder 0700, file 0600). It holds project names and paths and, since 2026-12-05, the
+  personal program entries (an account's name, command and home) — so it **never goes into the repo**, and the export line says when it carries them.
 - **import** is a dry run unless `--apply`: it prints every action. Order: preflight (the app answers `herdr-app status`; version differences warned) →
-  env (deploy mods and layout through `herdr_sync.py --repo <unpacked dir>`; merge settings and keys with a backup) → `layout.switch my-main` and the clicks →
+  env (merge `programs.local.json` into the state folder **first**, so the deploy that follows already sees it — deploy mods and layout through
+  `herdr_sync.py --repo <unpacked dir>`; merge settings and keys with a backup) → `layout.switch my-main` and the clicks →
   workspace (spaces first, then groups and colours). A space that already exists (same machine, folder, name) is skipped. It never closes or renames anything and never takes focus (`focus: false`).
 - A folder that does not exist on the new machine: the space is not created (it would silently start in home); it is skipped and reported ("clone the repo, then import again").
 - Groups and colours: `herdr-app do space-tree.import-groups` — a new command in `space-tree`; the tool writes the mapping (`{machine, group, folded, spaces: [space id]}` and `{space id: colour}`
@@ -39,12 +42,14 @@ python3 herdr_transfer.py import FILE [--apply] [--only env|workspace] [--agents
 ## Bundle shape (`manifest.json` first, then)
 
 ```
-manifest.json                  {version: 1, created, herdr_version, parts: [...]}
+manifest.json                  {version: 1, created, herdr_version, parts: [...], personal_entries: [keys] or []}
 env/mods/<name>/…              our mods only (no gpui-kit.d.ts)
 env/layouts/my-main.json
 env/settings.json              allowlisted keys (worktrees, zoom, sounds, font_*, terminal_*, minimum_contrast, appearance)
 env/keys.json
 env/layout-state.json          {nodes: {id: {size, active}}}
+env/programs.local.json        the personal entries, when the machine has them (its own layer, outside the app home;
+                               written 0600, and its folder 0700 when the import creates it)
 workspace.json                 {layout, machines: [{machine|null, groups: [{name, folded, spaces: [key]}], ungrouped: [key]}],
                                 spaces: {key: {name, named, folder, machine, color, tabs: [{name, named, panes: [{cwd, name, program}]}]}}}
 ```
@@ -54,6 +59,10 @@ workspace.json                 {layout, machines: [{machine|null, groups: [{name
 ## Decisions taken
 
 1. The bundle is private, outside the repo.
+2bis. `programs.local.json` travels, and on import **the bundle's key wins** (its command and home are the ones it was written
+   for) while every entry the target machine has of its own stays; the previous file is backed up like the merged settings.
+   It is written before the deploy step because that step is what merges the layer into `programs.json` — and the bundle's own
+   `env/` holds no repo `programs.json`, so on the new machine the entries reach the table with its first plain deploy.
 2. Agents: shell + a line in the report; `--agents=launch` starts the program fresh.
 3. Split geometry is flattened.
 

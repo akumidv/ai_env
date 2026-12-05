@@ -70,7 +70,7 @@ no files outside Herdr.
 | asks (question / confirmation) | `blocked` | `?` in a ring, pulsing | blue, strong (`t.done`) |
 | waits for prompt | `done` | hourglass (`mods/space-tree/hourglass.svg`): the best time to answer | yellow (`t.working`) |
 | idle, seen | `idle` | hourglass, the same as `done` (not in tabs) | yellow (`t.working`) |
-| sleeping (fresh context) | `sleeping`: seen and quiet after a manual `/compact`, `/clear` or a new session (below) | empty ring | light blue (`t.accent`) |
+| sleeping (fresh context) | `sleeping`: quiet after a manual `/compact`, `/clear` or a new session, whether or not its rest was seen (below) | empty ring | light blue (`t.accent`) |
 | cache chip | not working for ≥ 40 min | an SVG clock alone (the agents list below shows the minutes) | red (`t.blocked`) |
 | cache expired | not working for ≥ 60 min | filled dot in the sleeping ring's footprint (no clock, no time) | red (`t.blocked`) |
 
@@ -142,10 +142,38 @@ deliberately does not use `t.blocked`; red is kept for the cache chip.
   **Why manual only:** an auto-compaction happens in the middle of a running task; the agent goes on working and its reply right after is news, not a fresh start
   (seen 2026-11-27: a session replied 11 s after an auto-compact marker and was shown asleep, with no hourglass and later no chip).
   `space-tree` reads the folder every 30 s (one `exec`, never from render) and `publishState` (`agent-state.js`, `quietAfterCompact`) covers an agent
-  that has been resting since at most 60 s after the marker (or before it). **The marker only silences the cache chip and never hides an unseen reply:** a covered `done` (finished while the owner
-  was not looking) stays `done` (hourglass) with no cache chip, even past 40 min; a covered `idle` (already seen) is published as `sleeping` (a light blue empty ring (`t.accent`), no chip; it was `idle` before 2026-11-26).
+  that has been resting since at most 60 s after the marker (or before it). **A covered agent sleeps, seen rest or unseen reply alike** (owner, 2026-12-05: an agent that
+  answered and was compacted by hand afterwards is resting, and the hourglass that stayed on it read as a reply nobody had seen): a covered `done` and a covered `idle` are both published as
+  `sleeping` (a light blue empty ring (`t.accent`), no chip; `idle` became `sleeping` before this, on 2026-11-26). A `done` no marker covers — the agent worked again after it, or rested long
+  after — keeps the hourglass and the normal chip.
   `resume` is left out on purpose: a resumed context is large and its cache is cold, so the chip is real news there. Any later work changes the stamp and ends the quiet. A question
   (`blocked`) and `working` are never touched. The hook commands are in [`claude-hooks.json`](../claude-hooks.json) (README "Compact marker"; test `tests/claude_hooks_test.py`). Qwen Code's `/compress` leaves the same marker through its own `PostCompact` hook ([`qwen-hooks.json`](../qwen-hooks.json), added 2026-12-01). **Auto-compact (built 2026-12-01; agents on other machines included 2026-12-05):** at 55 min of rest, `space-tree` sends `/compact` (`/compress` for Qwen) once until the owner prompts again (`autoCompactCommand`, `trackAutoSent`, `agent-state.js`; README "Auto-compact").
+- **Codex leaves the same marker (built 2026-12-06, from the owner's report the same day).** Codex was the one harness
+  nothing marked: the compact command is sent to it (`COMPACT_COMMAND.codex = "/compact"`, which codex 0.174.0 does have), its context
+  really shrinks — and the sidebar never heard about it. Seen in a local Codex space on 2026-12-05, whose rollout carries two
+  `"type": "compacted"` events: the agent went on showing its chip, and the 55-minute auto-compact ended in the red expired chip
+  the marker is supposed to prevent.
+  Codex speaks Claude Code's hook schema — `PostCompact` with `trigger: "manual" | "auto"` on stdin, `SessionStart` whose matcher
+  filters `source` (`startup | resume | clear | compact | fork`) — and keeps its hooks in `$CODEX_HOME/hooks.json`, which `deploy`
+  merges into with the same `merged_settings` / `own_hooks` as the other two (the JSON shape is identical, our commands are
+  recognised by the same `MARKERS`). A home is enough for the pair, an existing `hooks.json` is not — Codex writes none until
+  something is hooked, and a home without it is exactly where the marker was missing; `deploy` creates the file there (and reads a
+  missing live file as empty, which it had never needed to do before).
+  **Why `hooks.json` rather than `[hooks]` in `config.toml`:** a layer that has both makes codex print a warning on every start,
+  and `config.toml` is a file codex rewrites itself (its `/statusline` picker did exactly that on 2026-12-05).
+  **The trigger is not filtered (owner's choice, 2026-12-06).** A manual `/compact` and codex's own compaction both leave the marker.
+  Claude's and Qwen's hooks stay manual-only: there an auto-compaction happens inside a running task, and a session was seen replying
+  11 s after one and being shown asleep (above). Codex compacts at the start of a turn, when the agent is `working` and
+  `quietAfterCompact` refuses the marker anyway, so marking `auto` too can only help — after any compaction the context is small and
+  the cold-cache warning would be noise.
+- **What a Codex marker still needs from the owner.** Codex runs a hook only once it is trusted: `[hooks.state."<source>:<event>:<group>:<handler>"].trusted_hash`,
+  reviewed in the app's `/hooks`. After a deploy he trusts it once per machine, and again whenever our command text changes (a new hash)
+  or when another tool's groups shift the indexes under ours — the same file is where the owner's other IDE keeps its hooks, so ours are
+  appended at the end of each event, which leaves the indexes that file already had. `features.hooks` is Stable and on by default
+  (0.174.0), nothing to enable. Hook commands run unsandboxed as `sh -c <command>` with the event JSON on stdin, so `HC_TERMINAL_ID`
+  reaches them the way it reaches Claude's; that inheritance is implied by the shell rather than promised in the docs, and the first
+  compaction in a Herdr terminal is the proof. Deployed by `herdr_sync.py deploy --agent-only`, so a server with no Herdr app marks its
+  Codex compacts too.
 - **An agent on another machine is quiet after its own `/compact` or `/clear` (built 2026-12-05).** The hook runs where the agent runs, so a remote agent's marker sits in
   **that machine's** `~/.config/herdr-app/ai_env/compacted`, and reading this computer alone left `/compress` on a remote space unmarked: the agent kept the hourglass that waits and
   grew the red chip after 40 min (owner, 2026-12-05, seen on a remote Qwen space). `pollCompacted` now asks every machine whose layout is `ready` (`exec` with `on`, the folder being that

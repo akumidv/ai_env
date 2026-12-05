@@ -67,7 +67,7 @@ assert.equal(quietAfterCompact("idle", MARK + COMPACT_GRACE_MS + 1, MARK), false
 assert.equal(quietAfterCompact("working", MARK, MARK), false);
 assert.equal(quietAfterCompact("blocked", MARK, MARK), false, "a question is never hidden");
 assert.equal(quietAfterCompact("done", 0, undefined), false);
-// The marker silences the chip only: a seen rest (idle) sleeps, an unseen reply (done) still waits, past 40 min too.
+// A covered agent sleeps, seen rest or unseen reply alike; only a question or work is never hidden.
 const quiet = publishState(
   { t1: { s: "idle", at: MARK + 2000 }, t2: { s: "idle", at: 0 }, t3: { s: "idle", at: MARK + 11000 }, t4: { s: "idle", at: MARK + 30 * MIN } },
   [agent("t1", "idle"), agent("t2", "done"), agent("t3", "done"), agent("t4", "done")],
@@ -75,14 +75,14 @@ const quiet = publishState(
   { t1: MARK, t3: MARK, t4: MARK },
 );
 assert.deepEqual(quiet.t1, { status: "sleeping", since: MARK + 2000, cache: null }, "idle after the marker sleeps");
-assert.deepEqual(quiet.t3, { status: "done", since: MARK + 11000, cache: null }, "a reply after an auto-compact-like run waits, no chip");
-assert.deepEqual(quiet.t4, { status: "done", since: MARK + 30 * MIN, cache: "expired" }, "done well after the marker: the normal chip");
+assert.deepEqual(quiet.t3, { status: "sleeping", since: MARK + 11000, cache: null }, "a reply right after a compact sleeps too, no chip (owner, 2026-12-05)");
+assert.deepEqual(quiet.t4, { status: "done", since: MARK + 30 * MIN, cache: "expired" }, "done well after the marker: the agent worked again, the normal chip");
 assert.equal(publishState({ t3: { s: "idle", at: MARK + 11000 } }, [agent("t3", "done")], MARK + 11000 + CACHE_WARN_MS, { t3: MARK }).t3.cache, null, "no chip past 40 min");
 assert.equal(publishState({ t3: { s: "idle", at: MARK + 11000 } }, [agent("t3", "working")], MARK + 90 * MIN, { t3: MARK }).t3.status, "working", "work is never hidden");
 assert.equal(publishState({ t3: { s: "blocked", at: MARK + 11000 } }, [agent("t3", "blocked")], MARK + 90 * MIN, { t3: MARK }).t3.cache, "expired", "a question keeps its chip");
 assert.equal(worstOf([quiet.t1, { status: "sleeping", since: 0, cache: null }]).status, "sleeping", "all asleep: the aggregate sleeps");
 assert.equal(worstOf([quiet.t1, { status: "idle", since: 0, cache: null }]).status, "idle", "one awake agent wakes the aggregate");
-assert.equal(worstOf([quiet.t1, quiet.t3]).status, "done", "an unseen reply leads over a sleeper");
+assert.equal(worstOf([quiet.t1, quiet.t4]).status, "done", "a reply no marker covers leads over a sleeper");
 assert.equal(quiet.t2.status, "done", "no marker, no change");
 assert.equal(quiet.t2.cache, "expired");
 

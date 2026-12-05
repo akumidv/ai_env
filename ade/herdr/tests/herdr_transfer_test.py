@@ -216,6 +216,17 @@ class ExportTest(TransferCase):
             self.assertNotIn(str(self.home), text, name)  # no user name in the bundle
         self.assertNotIn("must", "".join(files.values()))  # other shared keys never travel
 
+    def test_personal_program_entries_travel(self):
+        """programs.local.json is the one config layer outside the app home; the bundle carries it and says so."""
+        self.write(self.tmp / "state/programs.local.json", json.dumps(
+            {"programs": {"second-account": {"name": "Second account", "run": ["second-account"]}}}))
+        files = self.read_bundle(self.export())
+        self.assertEqual(json.loads(files["env/programs.local.json"])["programs"]["second-account"]["run"], ["second-account"])
+        self.assertEqual(json.loads(files["manifest.json"])["personal_entries"], ["second-account"])
+        self.assertIn("with 1 personal program entry", self.run_main("export", str(self.tmp / "b2.tar.gz"))[1])
+        (self.tmp / "state/programs.local.json").unlink()
+        self.assertNotIn("env/programs.local.json", self.read_bundle(self.export("bare.tar.gz")))
+
     def test_no_workspace(self):
         files = self.read_bundle(self.export("small.tar.gz", "--no-workspace"))
         self.assertNotIn("workspace.json", files)
@@ -277,6 +288,49 @@ class ImportEnvTest(TransferCase):
         self.assertEqual(self.window.do_calls(), [("layout.resize", {"id": "panel-body", "weight": 2.5}),
                                                   ("layout.select", {"stack": "panel-body", "child": "changes"})])
         self.assertIn("skipped sidebar: not in the layout", out)
+
+    def test_personal_entries_merge_before_the_redeploy(self):
+        # the repo's table and the personal file, already merged in the app home as a deploy would leave it
+        # (the export compares programs.json merged, so an app file without the personal entry is drift)
+        entry = {"name": "Second account", "run": ["second-account"]}
+        self.write(self.repo / "programs.json", json.dumps({"programs": {"qwen": {"name": "Qwen Code", "run": ["qwen"]}}}))
+        self.write(self.tmp / "state/programs.local.json", json.dumps({"programs": {"second-account": entry}}))
+        self.write(self.app / "programs.json", json.dumps({"programs": {"qwen": {"name": "Qwen Code", "run": ["qwen"]}, "second-account": entry}}))
+        bundle = self.export()
+        # the target machine has the same key its own way and an entry of its own
+        self.write(self.tmp / "state/programs.local.json", json.dumps(
+            {"programs": {"second-account": {"name": "Old name"}, "own-entry": {"name": "Own", "run": ["own"]}}}))
+        code, out, err = self.run_main("import", str(bundle), "--apply", "--only", "env")
+        self.assertEqual(code, 0, out + err)
+        local = json.loads((self.tmp / "state/programs.local.json").read_text())["programs"]
+        self.assertEqual(local["second-account"]["run"], ["second-account"], "the bundle's key comes from the bundle")
+        self.assertEqual(local["own-entry"], {"name": "Own", "run": ["own"]}, "an entry of this machine stays")
+        self.assertIn("programs.local.json: personal entries", out)
+        # the bundle's env/ carries mods and layouts only, so the entry lands in programs.json on the machine's own
+        # next deploy from its repo — which is exactly what the restored file is for
+        done = subprocess.run([sys.executable, str(HERE.parent / "herdr_sync.py"), "deploy", "--repo", str(self.repo)],
+                              capture_output=True, text=True,
+                              env={**os.environ, "HERDR_APP_HOME": str(self.app), "HERDR_PROFILE_STATE_DIR": str(self.tmp / "state"),
+                                   "PATH": f"{self.tmp / 'bin'}{os.pathsep}{os.environ['PATH']}"})
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(set(json.loads((self.app / "programs.json").read_text())["programs"]),
+                         {"qwen", "second-account", "own-entry"}, "the machine's deploy merges the restored file over its repo table")
+        self.assertEqual(json.loads((self.config.backups / "T1" / "programs.local.json").read_text())["programs"]["own-entry"]["name"], "Own",
+                         "the previous file backed up")
+        self.assertEqual(stat.S_IMODE(os.stat(self.tmp / "state/programs.local.json").st_mode), 0o600)
+        # a machine that never had the layer: the folder and the file are made private
+        (self.tmp / "state/programs.local.json").unlink()
+        code, out, err = self.run_main("import", str(bundle), "--apply", "--only", "env")
+        self.assertEqual(code, 0, out + err)
+        made = self.tmp / "state/programs.local.json"
+        self.assertEqual(set(json.loads(made.read_text())["programs"]), {"second-account"})
+        self.assertEqual(stat.S_IMODE(os.stat(made).st_mode), 0o600, "an account entry is not world readable")
+        # a dry run leaves the machine's file alone
+        self.write(self.tmp / "state/programs.local.json", json.dumps({"programs": {"own-entry": {"name": "Own"}}}))
+        code, out, err = self.run_main("import", str(bundle), "--only", "env")
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("would set", out)
+        self.assertEqual(set(json.loads((self.tmp / "state/programs.local.json").read_text())["programs"]), {"own-entry"})
 
     def test_import_ignores_settings_outside_the_allowlist(self):
         bundle = self.forged("forged.tar.gz", settings={"zoom": 2, "core": "/evil/hc", "theme": "x", "font_weight": 700})

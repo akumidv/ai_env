@@ -10,8 +10,8 @@ The repository is the source of truth: edit here, then `deploy`.
 
 `--repo DIR` (before or after the command) takes mods/ and layouts/ from DIR instead of this folder
 (herdr_transfer.py deploys an unpacked bundle that way).
-`--agent-only` limits any command to the agent-side parts (AGENT_KINDS: the Claude / Qwen hooks and the ~/.bashrc block)
-and needs no Herdr app home and no `herdr-app`: a server whose agents run in herdr-core terminals (docs/remote.md, "Install").
+`--agent-only` limits any command to the agent-side parts (AGENT_KINDS: the Claude / Qwen / Codex hooks and the ~/.bashrc
+block) and needs no Herdr app home and no `herdr-app`: a server whose agents run in herdr-core terminals (docs/remote.md, "Install").
 
 What is synced: every folder under mods/ (one Herdr mod each), every file under layouts/ and under themes/,
 programs.json (agents for the + menu and how programs show) and program-icons/ (the icons it names).
@@ -22,7 +22,10 @@ claude-hooks.json = the Claude Code hooks this component needs (compact marker, 
 variant label); deploy merges them into the settings.json of every Claude config dir (~/.claude and each
 ~/.claude-<name> with a settings.json; $HERDR_CLAUDE_DIRS, `:`-separated, replaces the list): hooks of this component
 (recognised by MARKERS in their command) are replaced, every other hook stays. qwen-hooks.json does the same for
-~/.qwen/settings.json (Qwen's compact marker after /compress; $HERDR_QWEN_DIRS replaces the list).
+~/.qwen/settings.json (Qwen's compact marker after /compress; $HERDR_QWEN_DIRS replaces the list). codex-hooks.json does
+it for Codex, whose hooks live in a file of their own: ~/.codex and each ~/.codex-<name> get our two marker groups merged
+into their hooks.json (a home without one gets it written; $HERDR_CODEX_DIRS replaces the list). Codex runs a hook only
+after the owner trusted it in that app (/hooks) — see docs/left-panel.md, "Codex leaves the same marker".
 keys.json = key bindings this component needs (search in a terminal and in the Files panel); deploy merges them into the
 app home's keys.json, section by section: a missing key is added, a key the owner bound to another action is kept and
 reported (status counts it as in sync, "kept (owner's binding)"), every other section and key stays as it is, backup
@@ -91,6 +94,17 @@ def qwen_dirs():
         return [Path(p) for p in os.environ["HERDR_QWEN_DIRS"].split(":") if p]
     d = Path.home() / ".qwen"
     return [d] if (d / "settings.json").is_file() else []
+
+
+def codex_dirs():
+    """The Codex homes whose hooks.json gets codex-hooks.json ($HERDR_CODEX_DIRS, `:`-separated, replaces the list).
+
+    A home is enough, an existing hooks.json is not: Codex creates none until something is hooked, and that is exactly
+    the machine where the compact marker is missing."""
+    if os.environ.get("HERDR_CODEX_DIRS") is not None:
+        return [Path(p) for p in os.environ["HERDR_CODEX_DIRS"].split(":") if p]
+    home = Path.home()
+    return [d for d in [home / ".codex", *sorted(home.glob(".codex-*"))] if d.is_dir()]
 
 
 def ours(hook):
@@ -264,6 +278,9 @@ def pairs(agent_only: bool = False) -> list:
     if (REPO / "qwen-hooks.json").is_file():
         for d in qwen_dirs():
             out.append(("hooks", REPO / "qwen-hooks.json", d / "settings.json"))
+    if (REPO / "codex-hooks.json").is_file():
+        for d in codex_dirs():
+            out.append(("hooks", REPO / "codex-hooks.json", d / "hooks.json"))
     if (REPO / "bashrc.sh").is_file():
         out.append(("bashrc", REPO / "bashrc.sh", bashrc_file()))
     if agent_only:
@@ -373,7 +390,10 @@ def deploy(args):
         elif kind == "programs":
             l.write_text(json_text(merged_programs(r)))
         elif kind == "hooks":
-            l.write_text(json_text(merged_settings(json.loads(l.read_text()), json.loads(r.read_text()))))
+            # a Codex home can exist with no hooks.json at all (nothing was hooked yet); the Claude and Qwen dirs are
+            # chosen by having their settings.json, so only that case is new here
+            live = json.loads(l.read_text()) if l.exists() else {}
+            l.write_text(json_text(merged_settings(live, json.loads(r.read_text()))))
         elif kind == "bashrc":
             l.write_text(merged_bashrc(l.read_text() if l.exists() else "", r.read_text()))
         else:

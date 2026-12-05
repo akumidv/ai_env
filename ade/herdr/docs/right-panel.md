@@ -122,6 +122,75 @@ take no fold: the row is 24 px and a button 22 px, so a click landing on the row
 selects a file, which is the row's own action, not a hidden list.
 Code: `mods/git-panel/main.js` `section`, `dirRow`.
 
+## Download and upload in Files (built 2026-12-05)
+
+Owner request 2026-12-05: take a file off the machine it is on (download) and put a file onto it (upload), with one approach
+for both directions and for this computer («но и на локальную тоже — какой-то единый подход») — so the panel has no local-only
+special case. `+` was switched off for a tree on another machine; it is open now. `Open` stays hidden there, honestly: it starts
+the system's default app, which only exists where the panel itself runs.
+
+**The primitive.** `runXfer({path, on} src, {path, on} dst, {exec})`, `on` null for this computer. Remote→local (download),
+local→remote (upload) and local→local (a copy) are the same call; only the machine names differ, and a local side simply carries
+no flag. Remote→remote is refused by `plan` (it would need a staging file here; nothing in the panel asks for it).
+
+**Why the bytes stay out of the mod.** `exec` hands stdout back as a *string* (invalid UTF-8 would not survive) and hc cuts a
+command's output at 8 MiB, so a file cannot travel through JS. The mod runs a small **local** `sh -c` per chunk and that script
+calls `hc` itself, redirecting bytes to and from files. Measured 2026-12-05 against a connected remote machine, scratch files in
+its `/tmp`, removed after:
+
+| step | command | measured |
+|---|---|---|
+| a remote chunk out | `hc exec --on <m> -- dd if=<path> bs=<n> skip=<i> count=1 status=none`, stdout redirected to a local file (`dd` needs no shell) | 7 MB byte-exact; two 4 MB chunks joined match the source's sha256 |
+| the first chunk in | `hc file write [--on <m>] <path> < <chunk>` | 200 KB and 7 MB byte-exact; makes missing folders; refuses more than 8 MB piped in |
+| the rest in | `hc exec -i [--on <m>] -- sh -c 'cat >> "$1"' sh <path> < <chunk>` | 5 MB + 5 MB match the joined file's sha256 — raw bytes do survive hc's stdin |
+| a side that is this computer | the same two commands with the flag left out | the local run below asks no machine at all (the test reads the calls) |
+| an empty file | `hc file write --on <m> <path> < /dev/null` | created, 0 bytes — this is what the remote `+` does |
+
+Throughput 1.5–4 MB/s (8 MB up in 1.8 s, 8 MB down in 4.5 s); one `hc exec` round trip costs 0.09 s, so chunking is free.
+The 8 MiB ceiling is hc's own on both stdin and stdout, so **CHUNK = 6 MB** of raw bytes and any size works as a sequence.
+
+**How a run goes** (built). The destination is written as `<dst>.herdr-part` (`hc file write < /dev/null` first, which also makes
+the folders) and renamed at the end (`mv -f` on the machine that holds it), so a broken run never leaves half a file under the
+name the person asked for; the part is removed on any failure. The byte count of the part is read back and compared before the
+rename — hc's own stdout ceiling truncates *silently* (it cuts at 8 MiB and still exits 0), so trusting the exit code is not
+enough. One `exec` per chunk (120 s timeout) so the header can show progress (`name · 12 MB / 34 MB`); `exec` has no cancel, so
+a run is not interruptible — it ends when the mod reloads. Over **500 MB** is refused with a toast. There is no staging file:
+each download chunk is pulled straight into the part, each upload chunk is read from the local source. Between two *other*
+machines `plan` refuses (it would need one), and the panel never asks for that.
+
+**Where it shows** (built). The tree row's right-click menu gained an action group beside its Path group (`copy-menu.js
+rowActions`): a **file** offers *Transfer → Save to this computer*; a **folder** offers *Folder → New file here* (the owner
+asked for making a file from a folder's menu, 2026-12-05 — it opens the `+` row with that folder's path already typed, so only
+the name is left to add) and *Folder → Upload files here*. A menu item now carries `{label, act}` where a copy item
+carries `{label, text}`; the popup is another copy of the mod, so the act travels as data and comes back through shared
+`file-panel.row-action` `{mode, path, on, token, at}` — taken by a 250 ms timer, and only by the copy whose `token` it is (the
+`git-panel` harness menu's pattern). `git-panel`'s byte-identical copy of the helper is unchanged in behaviour; its test keeps
+checking the two files match. Buttons: **↓** in the preview header (the open file) and **Upload** in the panel header (the tree's
+folder) — a text label rather than the proposed tree-header `↑`, which would have read as the row's "parent folder" arrow.
+
+**Both directions ask the same way** (built, the owner's 1a/2a/3/4). Upload is `pickFiles({multiple: true})` (the system's picker,
+this computer) into the folder the row is in, several files one after another; download is `pickFolder({prompt: "Save here"})`.
+Cancel does nothing. **Neither picker has been run on this box** (no synthetic clicks from here), so both have a fallback:
+a download whose picker *fails* (rejects, not cancels) takes the remembered folder, `~/Downloads` the first time; an upload whose
+picker fails opens a row where the file's path is typed instead, `+` row's pattern. The last answer of each is remembered in
+localStorage `file-panel.prefs` (`downloadDir`, `uploadDir`; `downloadDir` is the fallback). A taken name gets ` (2)`, ` (3)` …
+(up to 20 asked of the machine that holds the folder) rather than replacing.
+
+**A local tree offers the same two items** — *Save to this computer* copies a file into another folder, *Upload files here*
+copies one in; the primitive's local case is the same call with `on` null, and its steps carry no `--on` at all (the test asserts
+that). The remote `+` is open too (the owner's choice): an empty file is made on the other machine the same way. It cannot be
+edited there yet (`edit.js editBlock` still refuses a remote file), so a remote `+` reveals the file and shows it in the preview
+instead of opening the centre editor, which `Open` in the preview header stays hidden for.
+
+Built as `mods/file-panel/xfer.js` (pure: `XFER`, `plan`, `xferArgv`, `runXfer`, `sizeOf`, `freeName`, `clashCandidates`,
+`partOf`, `bytesLabel`, the limits) wired in `mods/file-panel/main.js` (`takeXfer`, `download`, `upload`, `copyAll`, `xferLine`,
+`pickRow`). `node tests/file-xfer.test.mjs` runs real bytes against a fake `hc` on PATH whose machines are folders (a machine's
+disk is `<temp>/<name>`): 2.4 KB in 1 KB chunks up, down, and copied here, sha256 equal in all three; the ` (2)` clash; the size
+refusal naming the run's own limit; a refused call at chunk 2 removing the part on both sides; a local run that asks no machine.
+End to end through the real hc: 13 MB in 3 chunks, 7.4 s up and 6.6 s down, sha256 equal, scratch removed after. `herdr-app check
+mods/file-panel` passed, `herdr-app status` reports no errors, the Files header with **Upload** was seen in a screenshot of the
+running window. Not verified: a real click on any of it — the menu group, both pickers, the progress line, the typed-path row.
+
 ## Git actions row in Changes (built 2026-11-27)
 
 Backlog C2 (owner 2026-11-27). The header's text buttons Push/Publish and Fetch became one compact row of icon buttons at the

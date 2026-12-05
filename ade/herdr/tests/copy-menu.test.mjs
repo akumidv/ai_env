@@ -14,7 +14,7 @@ assert.ok(readFileSync(source).equals(readFileSync(copy)), "git-panel/copy-menu.
 // The mod file is a plain `.js` module without a package.json next to it: load a `.mjs` copy.
 const dir = mkdtempSync(join(tmpdir(), "copy-menu-"));
 copyFileSync(source, join(dir, "copy-menu.mjs"));
-const { MENU_PAD, MENU_TITLE_H, MENU_ROW_H, relativePath, joinPath, baseName, subjectOf, htmlText, pathMenu, branchMenu, commitMenu, hasItems, menuHeight } = await import(join(dir, "copy-menu.mjs"));
+const { MENU_PAD, MENU_TITLE_H, MENU_ROW_H, relativePath, joinPath, baseName, subjectOf, htmlText, pathMenu, rowActions, branchMenu, commitMenu, hasItems, menuHeight } = await import(join(dir, "copy-menu.mjs"));
 
 const flat = (m) => m.groups.flatMap((g) => g.items.map((it) => [g.title, it.label, it.text]));
 
@@ -58,6 +58,19 @@ assert.deepEqual(flat(pathMenu("/r/p/src/a.js", "/r/p", { name: true })), [
   ["Path", "Copy name", "a.js"],
 ]);
 assert.equal(flat(pathMenu("/x/a.js", "/r/p"))[1][2], "/x/a.js", "outside the root: the full path stands in");
+
+// Row actions (file-panel only): an item carries `act` instead of `text`, and a row counts in the popup's height the same.
+assert.deepEqual(rowActions({ file: "/r/p/a.png", on: "alpha" }), [{ title: "Transfer", items: [{ label: "Save to this computer", act: { mode: "download", path: "/r/p/a.png", on: "alpha" } }] }]);
+assert.deepEqual(rowActions({ dir: "/r/p/src", on: null }), [{ title: "Folder", items: [
+  { label: "New file here", act: { mode: "new", path: "/r/p/src", on: null } },
+  { label: "Upload files here", act: { mode: "upload", path: "/r/p/src", on: null } },
+] }]);
+const fileMenu = { groups: [...pathMenu("/r/p/a", "/r/p").groups, ...rowActions({ file: "/r/p/a", on: null })] };
+const dirMenu = { groups: [...pathMenu("/r/p/src", "/r/p").groups, ...rowActions({ dir: "/r/p/src", on: "alpha" })] };
+assert.equal(hasItems(fileMenu), true);
+assert.equal(menuHeight(fileMenu), MENU_PAD * 2 + 2 * MENU_TITLE_H + 3 * MENU_ROW_H);
+assert.equal(menuHeight(dirMenu), MENU_PAD * 2 + 2 * MENU_TITLE_H + 4 * MENU_ROW_H, "a folder row adds New file here and Upload");
+assert.deepEqual(flat(dirMenu).map((x) => x.slice(0, 2)), [["Path", "Copy full path"], ["Path", "Copy path from project root"], ["Folder", "New file here"], ["Folder", "Upload files here"]]);
 
 // Branch and commit menus; empty values leave their item out.
 assert.deepEqual(flat(branchMenu("feature/x")), [["Branch", "Copy branch name", "feature/x"]]);

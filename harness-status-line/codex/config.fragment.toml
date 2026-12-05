@@ -1,0 +1,3 @@
+[tui]
+status_line = ["model-with-reasoning", "project-name", "context-remaining", "five-hour-limit", "weekly-limit", "context-window-size"]
+status_line_use_colors = true

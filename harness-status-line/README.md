@@ -25,8 +25,9 @@ qwen/
   statusline-command.sh
   settings.fragment.json        # {"ui": {"statusLine": {...}}} from ~/.qwen/settings.json
 codex/
+  config.fragment.toml          # [tui] status_line (item ids), status_line_use_colors
   codex-personal/               # per profile: ~/.codex, ~/.codex-personal
-    config.fragment.toml        # [tui] status_line, status_line_use_colors
+    config.fragment.toml
 mcode/
   statusline-command.sh         # the custom-command item
   config.fragment.yaml          # tui.statusLine (items) + tui.customStatusLine (the command)
@@ -160,5 +161,5 @@ Analyzer assumptions (in `profile.json`): prices come from the Anthropic table, 
 Connections **without limits** (Qwen Code, mcode, pay-per-token, Claude via API key) have no burn group: `work×` (your token pace vs usual), then the speed group `🐌`/`▸`/`🐇` + `spd×` (how fast the models answer now vs their own median, all harnesses on that endpoint; `~` — expected from the matrix) + time to the next load mode + tokens/s [session], and today's usage `day Σ3.2M` / `day $1.23`. Activity for `work` comes from the logs of **all** sessions, including the VS Code extension where there is no status line. Details — [docs/connections.md](docs/connections.md).
 
 - **Qwen Code** — `ui.statusLine` (type `command`) and its own `statusline-command.sh`, adapted to the fields Qwen passes on stdin; 5 s execution limit, 2 lines. `1.5× 🐌.9× – [115] · day Σ528K · Σ 900K→12K · main`.
-- **Codex** — built-in status line: `[tui] status_line = [...]` (item identifiers) and `status_line_use_colors`. The `~/.codex` and `~/.codex-personal` profiles are extracted separately; for profiles without these keys `extract` creates nothing.
+- **Codex** — built-in status line: `[tui] status_line = [...]` (item identifiers) and `status_line_use_colors`. The `~/.codex` and `~/.codex-personal` profiles are extracted separately; for profiles without these keys `extract` creates nothing. The list is Codex's own choice, made in its `/statusline` picker and pulled back here by `extract` (never hand-written): model · project · context left · 5 h limit · weekly limit · window size — with the key unset Codex shows model · dir · thread name. The measured items are drawn from what the server sends with `token_count` (`model_context_window`, `rate_limits.primary` 300 min / `.secondary` 10080 min), so in a fresh session they stay empty until the first reply. Built-in items cannot show burn, modes or cache — that would need Codex's script provider (`status_line_provider`, since 0.174), not done.
 - **mcode (MiniMax Code)** — `tui.statusLine` is a list of built-in items (setting it replaces the defaults, so the fragment lists them + `custom-command`); `tui.customStatusLine` runs `~/.minimax/statusline-command.sh` (no shell: `bash -c '…"$HOME"…'`). mcode passes no tokens on stdin, so the segment is built from the shared collector: `1.5× 🐌.9× · day Σ528K`. Format checked against the mcode 0.7.6 bundle.

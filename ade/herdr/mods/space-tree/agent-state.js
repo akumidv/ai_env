@@ -9,7 +9,9 @@ export const CACHE_EXPIRED_MS = 60 * 60 * 1000;
 // After a manual `/compact`, `/clear` or a new session the context is small, so a cold prompt cache costs next to
 // nothing. A PostCompact hook (manual only) and a SessionStart hook (startup|clear) leave a marker (the time, per
 // terminal); an agent that went to rest at most this long after the marker, or was already resting, has no cache
-// chip until it works again. The marker never hides a reply: a seen rest (idle) sleeps, an unseen one (done) still waits.
+// chip until it works again. The marker hides rest, never a question: a covered agent sleeps whether or not its rest
+// was seen — a compact is the owner's own "I was here", so an agent that finished and was compacted is resting, not
+// waiting (owner, 2026-12-05, for the `done` case: the hourglass after a `/compress` read as a missed reply).
 export const COMPACT_GRACE_MS = 60 * 1000;
 // A gone terminal's stamp is kept this long (it may come back after a restart).
 const FORGET_MS = 30 * 86400000;
@@ -70,14 +72,14 @@ export function trackSince(known, list, now) {
 }
 
 // shared("agent.state") {<address>: {status, since, cache}} for the listed agents, keys sorted so
-// an unchanged state compares equal as text. `status` is Herdr's own (done stays done); an agent quiet after a
-// compact has no cache chip, and when idle it is "sleeping". `compacted` = {<address>: marker ms}.
+// an unchanged state compares equal as text. `status` is Herdr's own, except under a compact marker: a covered agent
+// (seen rest or an unseen reply, `idle` or `done`) is published as "sleeping" with no cache chip. `compacted` = {<address>: marker ms}.
 export function publishState(since, list, now, compacted = {}) {
   const out = {};
   for (const a of [...list].sort((x, y) => (x.address < y.address ? -1 : 1))) {
     const at = since[a.address]?.at ?? now;
     if (!quietAfterCompact(a.status, at, compacted[a.address])) out[a.address] = { status: a.status, since: at, cache: cacheLevel(a.status, at, now) };
-    else out[a.address] = { status: a.status === "done" ? "done" : "sleeping", since: at, cache: null };
+    else out[a.address] = { status: "sleeping", since: at, cache: null };
   }
   return out;
 }

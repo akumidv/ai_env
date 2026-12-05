@@ -1,7 +1,8 @@
 // Right-click copy menus of the right panel: what each menu offers and the text each item copies.
 // Pure (no herdr / gpui imports). file-panel/copy-menu.js is the source; git-panel/copy-menu.js is a
 // byte-identical copy (mods cannot import each other; tests/copy-menu.test.mjs keeps them identical).
-// A menu is {groups: [{title, items: [{label, text}]}]}; it travels to the popup as overlay props.
+// A menu is {groups: [{title, items}]}; an item is {label, text} to put text on the clipboard, or {label, act} to ask
+// the panel for something (rowActions); it travels to the popup as overlay props.
 
 // The popup's geometry: its width and the heights its rows are drawn with (menuHeight sums them).
 export const MENU_WIDTH = 240, MENU_PAD = 5, MENU_TITLE_H = 22, MENU_ROW_H = 28;
@@ -53,6 +54,18 @@ export function pathMenu(abs, root, { name = false } = {}) {
     { label: "Copy path from project root", text: rel },
     ...(name ? [{ label: "Copy name", text: baseName(abs) }] : []),
   ]);
+}
+
+// The action group of a Files row (file-panel/xfer.js; docs/right-panel.md "Download and upload in Files"). An item
+// carries `act` where a copy item carries `text`: the popup is another copy of the mod, so an action travels as data and
+// comes back through the panel's own shared request key, never as a function in the props. A file is saved elsewhere; a
+// folder takes files and gets a new one.
+export function rowActions({ file = null, dir = null, on = null }) {
+  if (file) return [{ title: "Transfer", items: [{ label: "Save to this computer", act: { mode: "download", path: file, on } }] }];
+  return [{ title: "Folder", items: [
+    { label: "New file here", act: { mode: "new", path: dir, on } },
+    { label: "Upload files here", act: { mode: "upload", path: dir, on } },
+  ] }];
 }
 
 export function branchMenu(name) {

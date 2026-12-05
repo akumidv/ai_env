@@ -8,7 +8,10 @@
 // Terminal Ctrl-clicks on file paths land here through link.js
 // (shared "file-panel.open": {path, on, line, at}; {dir: true} for a folder; git-panel's "Files" button writes it too).
 // The "Changes" button asks git-panel for this file's diff (shared "git-panel.open": {path, on, at}).
-// A right-click on a tree row opens the copy menu (copy-menu.js): this mod again, as a popup with props {menu}.
+// A right-click on a tree row opens the copy menu (copy-menu.js): this mod again, as a popup with props {menu, token}.
+// The same menu's Transfer group asks for a copy (xfer.js; ↓ in the preview header, "Upload" above the tree): one
+// primitive moves a file between this computer and a machine in either direction; its pick comes back through
+// shared "file-panel.row-action" {mode, path, on, token, at}, taken by the copy whose menu it was.
 // Search (search.js; docs/right-panel.md "Search"): `find-in-files` (Ctrl+Shift+F, ⌕ in the tree header) shows a field
 // above the tree and rg's matches in the tree's place; `find` (Ctrl+F, ⌕ in the preview header) finds in the open file.
 // The search also reads terminals (scopes "terminals" / "all-terminals", from a terminal's keys through panel-tabs:
@@ -19,9 +22,10 @@
 // Both queries live in this copy's memory only. A press anywhere in the panel focuses it, so its keys section applies.
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, Editor, EditorState, TextView, ScrollHandle, InputState, Input } from "gpui-base";
-import { spaces, panes, terminals, hc, exec, readTextFile, writeTextFile, watchFolder, theme, settings, window, shared, setShared, run, nextCommand, home, appHome, checking, props, openOverlay, closeOverlay, notify } from "herdr";
+import { spaces, panes, terminals, hc, exec, readTextFile, writeTextFile, watchFolder, theme, settings, window, shared, setShared, run, nextCommand, home, appHome, checking, props, openOverlay, closeOverlay, notify, pickFiles, pickFolder } from "herdr";
 import { MD, HTML, previewKind, renders, withoutCode, previewImage, SPLIT_DEFAULT, treeHeight, treeShare, treeHeightFor, collapse, collapsedSide } from "./preview.js";
-import { MENU_WIDTH, MENU_PAD, MENU_TITLE_H, MENU_ROW_H, pathMenu, hasItems, menuHeight } from "./copy-menu.js";
+import { MENU_WIDTH, MENU_PAD, MENU_TITLE_H, MENU_ROW_H, pathMenu, rowActions, relativePath, hasItems, menuHeight } from "./copy-menu.js";
+import { runXfer, sizeOf, side, baseName, bytesLabel, MAX_XFER_BYTES } from "./xfer.js";
 import { workingFolder, fromTerminal, workingRoot } from "./working-folder.js";
 import { PROMPT, TRANSLATE, MAX_TRANSLATE_BYTES, TOOL_CALL_EXIT, STOPPED_EXIT, utf8Bytes } from "./translate.js";
 import { MAX_MATCHES, MAX_ROWS, MAX_FIND, SEARCH_TIMEOUT, SEARCH_DELAY, searchArgs, searchOutcome, lineSegments, resultRows, findOffsets, matchAt, stepMatch, lineOffset, paintWindow,
@@ -71,7 +75,8 @@ function openCopyMenu(menu, _event, extra = {}) {
   openOverlay({ mod: "file-panel", kind: "popup", width: MENU_WIDTH, height: menuHeight(menu), at: "pointer", props: { menu, ...extra } });
 }
 
-// The popup copy of this mod: group titles, one row per item; a click copies the item's text and closes.
+// The popup copy of this mod: group titles, one row per item; a click copies the item's text, or asks the panel for the
+// copy its action item names (shared "file-panel.row-action", tied to the panel copy by the menu's token), and closes.
 function copyMenuView(menu, t, handle) {
   const close = () => closeOverlay(props()?.overlay);
   return v_flex().id("copy-menu").track_focus(handle).w_full().p(MENU_PAD).bg(t.popover).text_size(12.8)
@@ -79,8 +84,12 @@ function copyMenuView(menu, t, handle) {
     .children(menu.groups.filter((g) => g.items.length).flatMap((g, gi) => [
       div().h(MENU_TITLE_H).flex_none().px(8).flex().items_center().text_size(11).text_color(t.dim).child(g.title),
       ...g.items.map((it, i) => h_flex().id(`copy-${gi}-${i}`).h(MENU_ROW_H).flex_none().px(8).rounded(7).items_center().cursor_pointer()
-        .text_color(t.foreground).hover((s) => s.bg(t.hover)).tooltip(it.text)
-        .on_click((_e, cx) => { cx.write_to_clipboard(it.text); close(); })
+        .text_color(t.foreground).hover((s) => s.bg(t.hover)).tooltip(it.text ?? it.label)
+        .on_click((_e, cx) => {
+          if (it.act) setShared("file-panel.row-action", { ...it.act, token: props()?.token, at: Date.now() });
+          else cx.write_to_clipboard(it.text);
+          close();
+        })
         .child(div().flex_1().min_w(0).truncate().child(it.label))),
     ]));
 }
@@ -139,11 +148,22 @@ export default class FilePanel extends View {
     this.newInput = InputState.new({ placeholder: "New file: name or folder/name" });
     this.newInput.on("change", (_e, cx) => { if (this.newFile) this.newFile.error = null; cx.notify(); });
     this.newInput.on("submit", (_e, cx) => this.createFile(cx));
+    // A copy the panel is running (xfer.js): {name, done, total, at, of}; null while nothing moves. The token is the
+    // Transfer menu this copy opened; only its request comes back to it (several panels can be open, one per slot).
+    this.xfer = null; this.xferToken = null;
+    this.xferHandled = shared("file-panel.row-action")?.at ?? 0;
+    // The upload's fallback for a computer with no working file picker: a row where the file's path is typed.
+    this.pick = null; this.focusPick = false;
+    this.pickInput = InputState.new({ placeholder: "A file on this computer: /home/…/name.ext" });
+    this.pickInput.on("change", (_e, cx) => { if (this.pick) this.pick.error = null; cx.notify(); });
+    this.pickInput.on("submit", (_e, cx) => this.submitPick(cx));
     if (checking()) return;
     this.followSpace(cx);
     this.resolveRoot(cx);
     this.refresh(cx);
     cx.timer.every(1000, cx => this.tick(cx));
+    // A Transfer menu closes on its own: the request is taken as soon as it is there, not at the next second.
+    cx.timer.every(250, cx => this.takeXfer(cx));
     cx.spawn(async cx => {
       for (;;) {
         const c = await nextCommand();
@@ -545,9 +565,11 @@ export default class FilePanel extends View {
     });
   }
 
-  // + in the header: shows the name row (again: keeps the typed name).
-  askNewFile(cx) {
+  // + in the header, or "New file here" on a folder row: shows the name row (a plain + keeps the typed name, a folder's
+  // menu starts the name inside it).
+  askNewFile(cx, inDir = null) {
     this.newFile = { error: null, busy: false };
+    if (inDir !== null) this.newInput.set_value(`${inDir}/`);
     this.newInput.focus(); this.focusNew = true;
     cx.notify();
   }
@@ -555,7 +577,7 @@ export default class FilePanel extends View {
   closeNewFile(cx) { this.newFile = null; this.panelFocus.focus(); cx.notify(); }
 
   // Enter in the name row: makes the file (and its folders) under the tree's folder, refused when the name exists, then
-  // opens it in the centre to edit.
+  // opens it — in the centre to edit here, in the preview on another machine, where nothing edits a file yet.
   createFile(cx) {
     const nf = this.newFile, ctx = this.ctx;
     if (!nf || nf.busy) return;
@@ -571,7 +593,8 @@ export default class FilePanel extends View {
         this.newFile = null;
         this.dirty = true;
         this.showInTree(path, cx);
-        this.openInCenter(path, ctx.on, { edit: true }, cx);
+        if (ctx.on) this.openAsked(path, cx, { on: ctx.on });
+        else this.openInCenter(path, ctx.on, { edit: true }, cx);
       } catch (e) { nf.error = String(e?.message ?? e); }
       finally { nf.busy = false; cx.notify(); }
     });
@@ -639,12 +662,143 @@ export default class FilePanel extends View {
     exec("sh", ["-c", script, "open", f.path], { timeout: 10000 }).catch(() => {});
   }
 
-  // Right-click on a tree row: the copy menu, with the path from the git repository root that holds the
-  // item (asked in the item's folder, on its machine), else from the Files root.
-  copyMenu(abs, event, _cx) {
+  // ---- download and upload (xfer.js; docs/right-panel.md "Download and upload in Files") -------------------------
+  // One primitive for both directions and for this computer (`on` = the machine the file lives on, null here), so a local
+  // folder is offered the same two actions a remote one is. The bytes move inside a local `sh -c` that calls hc itself:
+  // a mod's exec hands text back and hc cuts a command at 8 MiB, so JS only drives the steps (xfer.js).
+
+  // Where a file lies, as a toast words it: the machine's name, then the path with the home folder as ~.
+  shown(at) { return `${at.on ? `${at.on} · ` : ""}${short(at.path)}`; }
+
+  // The request a Transfer menu left — only the one this copy's menu wrote, taken as soon as it appears.
+  takeXfer(cx) {
+    const req = shared("file-panel.row-action");
+    if (!req || req.at <= this.xferHandled) return;
+    this.xferHandled = req.at;
+    if (!this.xferToken || req.token !== this.xferToken) return;
+    this.xferToken = null;
+    if (req.mode === "download") this.download(req.path, req.on ?? null, cx);
+    else if (req.mode === "upload") this.upload(req.path, req.on ?? null, cx);
+    else if (req.mode === "new") {
+      const rel = relativePath(req.path, this.ctx?.root);
+      this.askNewFile(cx, rel && rel !== "." ? rel : "");
+    }
+  }
+
+  // Takes `path` onto this computer. The system's picker asks for the folder; a box with no picker gets the remembered
+  // one (~/Downloads the first time), so a download never dead-ends.
+  download(path, on, cx) {
+    if (this.xfer) return;
+    const name = baseName(path);
+    cx.spawn(async (cx) => {
+      let dir, note = "";
+      try {
+        dir = await pickFolder({ prompt: "Save here" });
+        if (!dir) return; // cancelled
+      } catch {
+        dir = this.prefs.downloadDir || `${home()}/Downloads`;
+        note = " (no folder picker here, using the remembered folder)";
+      }
+      this.setPrefs({ downloadDir: dir });
+      await this.copyAll([{ name, src: side(path, on), dst: side(`${dir}/${name}`, null) }], "save", cx, note);
+    });
+  }
+
+  // Puts files from this computer into `dir`, a folder on `on`. No working picker: the row that asks for one path.
+  upload(dir, on, cx) {
+    if (this.xfer || this.pick) return;
+    cx.spawn(async (cx) => {
+      let files;
+      try { files = await pickFiles({ multiple: true, prompt: "Upload" }); } catch { this.askLocalPath(dir, on, cx); return; }
+      if (!files?.length) return;
+      this.setPrefs({ uploadDir: dirname(files[0]) });
+      await this.copyAll(files.map((p) => ({ name: baseName(p), src: side(p, null), dst: side(`${dir}/${baseName(p)}`, on) })), "upload", cx);
+    });
+  }
+
+  // One file after another (hc carries a single file at a time anyway). The first failure ends the batch with its reason;
+  // what was copied before it stays where it landed.
+  async copyAll(jobs, kind, cx, note = "") {
+    const done = [];
+    for (let i = 0; i < jobs.length; i++) {
+      const job = jobs[i];
+      this.xfer = { name: job.name, done: 0, total: 0, at: i + 1, of: jobs.length };
+      cx.notify();
+      try {
+        done.push(await runXfer(job.src, job.dst, { exec }, { onStep: (bytes, total) => { this.xfer.done = bytes; this.xfer.total = total; cx.notify(); } }));
+      } catch (e) {
+        this.xfer = null;
+        notify({ title: `Cannot ${kind} ${job.name}`, body: String(e?.message ?? e).slice(0, 300), level: "warning", timeout: 9000 });
+        cx.notify();
+        return;
+      }
+    }
+    this.xfer = null;
+    this.dirty = true; // a file that arrived shows in the tree
+    const one = done.length === 1, at = side(done[0].path, jobs[0].dst.on);
+    notify({
+      title: `${kind === "save" ? "Saved" : "Uploaded"} ${one ? baseName(at.path) : `${done.length} files`}${note}`,
+      body: one ? `${bytesLabel(done[0].bytes)} → ${this.shown(at)}` : done.map((r) => baseName(r.path)).join(", "),
+      level: "info", timeout: 7000,
+    });
+    cx.notify();
+  }
+
+  // The header's line while a copy runs: what is moving and how far it got.
+  xferLine(t) {
+    const x = this.xfer, of = x.of > 1 ? `${x.at}/${x.of} · ` : "";
+    return div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).tooltip(`${of}${x.name}`)
+      .child(`${of}${x.name} · ${x.total ? `${bytesLabel(x.done)} / ${bytesLabel(x.total)}` : "…"}`);
+  }
+
+  // A computer whose file picker does not open: the `+` row's pattern, the path typed instead.
+  askLocalPath(dir, on, cx) {
+    this.pick = { dir, on, error: null, busy: false };
+    this.pickInput.set_value("");
+    this.focusPick = true;
+    cx.notify();
+  }
+
+  closePick(cx) { this.pick = null; this.panelFocus.focus(); cx.notify(); }
+
+  submitPick(cx) {
+    const p = this.pick;
+    if (!p || p.busy) return;
+    const path = this.pickInput.value().trim().replace(/^~/, home());
+    if (!path.startsWith("/")) { p.error = "Type the file's whole path on this computer"; cx.notify(); return; }
+    p.busy = true;
+    cx.spawn(async (cx) => {
+      try {
+        if ((await sizeOf(side(path), { exec })) === null) { p.error = `There is no such file here: ${short(path)}`; return; }
+        this.setPrefs({ uploadDir: dirname(path) });
+        this.pick = null;
+        await this.copyAll([{ name: baseName(path), src: side(path, null), dst: side(`${p.dir}/${baseName(path)}`, p.on) }], "upload", cx);
+      } catch (e) { p.error = String(e?.message ?? e).slice(0, 200); }
+      finally { p.busy = false; cx.notify(); }
+    });
+  }
+
+  pickRow(t) {
+    const p = this.pick;
+    return this.own(v_flex().id("fp-pick-row").h(NEW_ROW_H).flex_none().px(8).py(4).gap(2).border_b(1).border_color(t.border).text_size(12)
+      .child(h_flex().gap(4).items_center()
+        .child(div().id("fp-pick-field").flex_1().min_w(0).h(22).px(6).flex().items_center().rounded(4).border_1().border_color(p.error ? t.ansi1 : t.accent).cursor_text()
+          .on_key_down((e, cx) => { if (e.key === "escape") { cx.stop_propagation(); this.closePick(cx); } })
+          .child(Input.new(this.pickInput).h_full().text_size(12).text_color(t.foreground)))
+        .child(this.button("fp-pick-ok", p.busy ? "…" : "Upload", t, cx => this.submitPick(cx), { disabled: p.busy, tip: "Copy that file into the folder (Enter)" }))
+        .child(this.button("fp-pick-close", "×", t, cx => this.closePick(cx), { tip: "Cancel (Escape)" })))
+      .child(div().text_size(11).text_color(p.error ? t.ansi1 : t.dim).truncate().child(p.error || `Into ${this.shown(side(p.dir, p.on))}`)));
+  }
+
+  // Right-click on a tree row: the copy menu, with the path from the git repository root that holds it (asked in the
+  // item's folder, on its machine), else from the Files root; plus Transfer, which copies the file or fills the folder.
+  copyMenu(abs, event, _cx, dir = false) {
     const ctx = this.ctx;
     if (!ctx?.root) return;
-    openCopyMenu(pathMenu(abs, ctx.root), event, { resolve: { abs, on: ctx.on ?? null } });
+    // The token ties the menu's request to this copy; a file is saved, a folder is what files are uploaded into.
+    this.xferToken = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    const actions = rowActions(dir ? { dir: abs, on: ctx.on ?? null } : { file: abs, on: ctx.on ?? null });
+    openCopyMenu({ groups: [...pathMenu(abs, ctx.root).groups, ...actions] }, event, { resolve: { abs, on: ctx.on ?? null }, token: this.xferToken });
   }
 
   // In the popup copy: the path from the git repository that holds the item (asked in its folder), else the Files root.
@@ -888,7 +1042,7 @@ export default class FilePanel extends View {
       out.push(h_flex().id(`fp-${path}`).h(24).flex_none().pl(6 + depth * 14).pr(8).gap(6).items_center().rounded(5).cursor_pointer()
         .when(sel, e => e.bg(t.raised).text_color(t.foreground)).hover(s => s.bg(t.hover))
         .on_click((_e, cx) => entry.dir ? this.toggle(path, cx) : this.openAsked(abs, cx, { on: this.ctx.on }))
-        .on_mouse_down("right", (e, cx) => { cx.stop_propagation(); this.copyMenu(abs, e, cx); })
+        .on_mouse_down("right", (e, cx) => { cx.stop_propagation(); this.copyMenu(abs, e, cx, entry.dir); })
         .child(entry.dir ? svg(`mods/file-panel/chevron-${open ? "down" : "right"}.svg`).size(12).flex_none().text_color(t.dim) : div().w(12).flex_none())
         .child(svg(`mods/file-panel/${entry.dir ? "folder" : "file"}.svg`).size(14).flex_none().text_color(entry.dir && !ignored ? t.muted : t.dim))
         .child(div().flex_1().min_w(0).truncate().text_color(mark === "A" ? t.ansi2 : mark === "D" || mark === "U" ? t.ansi1 : mark && mark !== "•" ? t.ansi3 : ignored ? t.dim : t.foreground)
@@ -1068,6 +1222,8 @@ export default class FilePanel extends View {
         .child(this.button("fp-find", "⌕", t, cx => this.openFind(cx, true), { active: this.findOpen, tip: "Find in this file (Ctrl+F)" }))
         .child(this.button("fp-changes", "Changes", t, () => this.openInChanges(f), { tip: "Show this file's changes in Changes" }))
         .child(this.button("fp-reveal", "⌖", t, cx => this.showInTree(f.path, cx), { tip: "Show in the tree" }))
+        .child(this.button("fp-save", "↓", t, cx => this.download(f.path, f.on ?? null, cx), { disabled: Boolean(this.xfer),
+          tip: this.xfer ? "A copy is running" : f.on ? `Save ${baseName(f.path)} on this computer (it is on ${f.on})` : `Copy ${baseName(f.path)} into another folder here` }))
         .when(!f.on, e => e.child(this.button("fp-open", "Open", t, () => this.openDefault(f), { tip: "Open with the default app (an .html in the browser, an image in the viewer)" })))
         .child(this.button("fp-ext", "↗", t, () => this.openExternal(f), { tip: "Open in VS Code (code -g)" }))
         .child(this.button("fp-close", "×", t, cx => this.closeFile(cx), { tip: "Close the preview" })))
@@ -1094,8 +1250,9 @@ export default class FilePanel extends View {
 
   // ---- divider: the only thing that moves the split or collapses a side ----------------------
 
-  // The height the tree and the preview share: the panel minus its border, header (and the new file's row) and the divider.
-  room() { return this.h - 2 - HEADER_H - (this.newFile ? NEW_ROW_H : 0) - DIVIDER_H; }
+  // The height the tree and the preview share: the panel minus its border, header (and the new file's or the picked
+  // file's row) and the divider.
+  room() { return this.h - 2 - HEADER_H - (this.newFile ? NEW_ROW_H : 0) - (this.pick ? NEW_ROW_H : 0) - DIVIDER_H; }
 
   // A press starts a drag (followed by the panel's window-wide move / release handlers); a double-click
   // resets to the default split with both sides shown.
@@ -1177,6 +1334,7 @@ export default class FilePanel extends View {
     if (this.focusSearch) { this.focusSearch = false; if (this.search.open) this.searchInput.focus(); }
     if (this.focusFind) { this.focusFind = false; if (this.findOpen) this.findInput.focus(); }
     if (this.focusNew) { this.focusNew = false; if (this.newFile) this.newInput.focus(); }
+    if (this.focusPick) { this.focusPick = false; if (this.pick) this.pickInput.focus(); }
     const t = theme(), f = this.file, room = this.room();
     // No open file: the preview collapses and the tree takes the full height, without the divider (owner, 2026-12-05);
     // the saved split comes back with the next file. During a drag the pointer decides (both sides shown).
@@ -1192,10 +1350,15 @@ export default class FilePanel extends View {
       .on_window_mouse_move((e, cx) => this.dragTo(e, cx))
       .on_window_mouse_up("left", (_e, cx) => this.endDrag(cx))
       .child(h_flex().h(HEADER_H).flex_none().px(12).gap(6).items_center().border_b(1).border_color(t.border)
-        .child(div().flex_1().font_semibold().child("Files"))
-        .child(this.button("fp-new", "+", t, cx => this.askNewFile(cx), { active: Boolean(this.newFile), disabled: !this.ctx?.root || Boolean(this.ctx?.on),
-          tip: !this.ctx?.root ? "No folder" : this.ctx?.on ? "A file on another machine is read-only here" : "New file in the tree's folder (folder/name makes the folders)" })))
+        .child(div().font_semibold().child("Files"))
+        .when(Boolean(this.xfer), e => e.child(this.xferLine(t))).when(!this.xfer, e => e.child(div().flex_1()))
+        .child(this.button("fp-upload", "Upload", t, cx => this.upload(this.ctx?.root, this.ctx?.on ?? null, cx),
+          { active: Boolean(this.pick), disabled: !this.ctx?.root || Boolean(this.xfer),
+            tip: !this.ctx?.root ? "No folder" : this.xfer ? "A copy is running" : `Copy files from this computer into ${short(this.ctx.root)}` }))
+        .child(this.button("fp-new", "+", t, cx => this.askNewFile(cx), { active: Boolean(this.newFile), disabled: !this.ctx?.root || Boolean(this.xfer),
+          tip: !this.ctx?.root ? "No folder" : this.xfer ? "A copy is running" : "New empty file in the tree's folder (folder/name makes the folders)" })))
       .when(Boolean(this.newFile), e => e.child(this.newFileRow(t)))
+      .when(Boolean(this.pick), e => e.child(this.pickRow(t)))
       .when(treeH > 0, e => e.child(this.treeView(t, showPreview ? treeH : null)))
       .when(!empty, e => e.child(this.dividerView(t)))
       .when(showPreview, e => e.child(f ? this.previewView(t) : v_flex().flex_1().min_h(0)));
